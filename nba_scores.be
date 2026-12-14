@@ -425,7 +425,7 @@ class NbaScores
       end
 
       # Measure 52x16 Score screen coordinates
-      var tri_end = 3 + max(text_ink_width(a_tri), text_ink_width(h_tri))
+      var tri_end = 1 + max(text_ink_width(a_tri), text_ink_width(h_tri))
       var st_w = max(text_ink_width(st_top), st_bot != "" ? text_ink_width(st_bot) : 0)
       var r_col = max(15, st_w + 1)
       if r_col > w - tri_end - 8
@@ -465,7 +465,7 @@ class NbaScores
       var a_pts_x = w - a_pts_w
       var h_pts_x = w - h_pts_w
 
-      var name_x = 2 + max(text_ink_width(a_tri), text_ink_width(h_tri)) + 2
+      var name_x = 1 + max(text_ink_width(a_tri), text_ink_width(h_tri)) + 2
       var a_nx = name_x
       var h_nx = name_x
       var a_nw = is_line ? (w - a_nx) : ((a_pts_s != "" ? a_pts_x - 2 : w) - a_nx)
@@ -766,10 +766,8 @@ class NbaScores
     # 52x16 layout
     if sub == 0
       # Screen 0: Game Scoreboard
-      rect_fill(0, 1, 2, 5, it[4])
-      rect_fill(0, 9, 2, 5, it[5])
-      text(3, 6, it[2], it[4])
-      text(3, 14, it[3], it[5])
+      text(1, 6, it[2], it[4])
+      text(1, 14, it[3], it[5])
 
       if it[6] != "" text(it[8], 6, it[6], it[10]) end
       if it[7] != "" text(it[9], 14, it[7], it[11]) end
@@ -797,10 +795,8 @@ class NbaScores
       end
     else
       # Screen 1: Per-Team Top Scorers
-      rect_fill(0, 1, 1, 5, it[4])
-      rect_fill(0, 9, 1, 5, it[5])
-      text(2, 6, it[2], it[4])
-      text(2, 14, it[3], it[5])
+      text(1, 6, it[2], it[4])
+      text(1, 14, it[3], it[5])
 
       if it[31] != nil
         scroll_text(it[25], 6, it[26], it[31], self.fg, self.name_scroll_opts)
