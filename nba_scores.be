@@ -1,7 +1,7 @@
 # @name    NBA Scores
 # @desc    Nightly NBA live score ticker with per-game top scorers from ESPN
 # @author  Antigravity
-# @version 1.2
+# @version 1.3
 # @config  every     number "Refresh"       default=60 min=15 max=300 unit=s help="How often to fetch live scores"
 # @config  dwell     number "Screen time"   default=4 min=2 max=15 unit=s help="Seconds per score or top-scorers screen"
 # @config  mode      select "Cycle mode"    default=cycle options=cycle,turn help="Cycle all games in one turn, or one game per turn"
@@ -9,6 +9,7 @@
 # @config  clutch    bool   "Crunch focus"  default=true help="Only cycle active Q4 (<=2m, <=9pt) or OT games"
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to pin first (e.g. BOS, LAL)"
 # @config  show_stat select "Scorer stats"  default=pts options=pts,line help="Points only (TATUM 31) or full stat line"
+# @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other cycle, every cycle, or off"
 # @config  hide_idle bool   "Hide if empty" default=false help="Skip app in rotation when no games match"
 # @config  live_c    color  "Live color"    default=#00E676 group="Colors"
 # @config  lead_c    color  "Scorer color"  default=#FFD54F group="Colors"
@@ -17,12 +18,12 @@
 import string
 
 class NbaScores
-  var url, period, dwell_ms, mode, filter, clutch, fav, show_stat, hide_idle
+  var url, period, dwell_ms, mode, filter, clutch, fav, show_stat, lead_freq, hide_idle
   var live_c, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, in_clutch
-  var items, slides
-  var show_ms, manual, cur_slide, turn_game
+  var items, slides, score_slides
+  var show_ms, manual, cur_slide, turn_game, pass
 
   def init()
     var u = store.get("feed_url")
@@ -56,6 +57,7 @@ class NbaScores
     end
 
     self.show_stat = store.get("show_stat")
+    self.lead_freq = store.get("lead_freq")
     self.hide_idle = store.get("hide_idle")
     self.live_c = store.get("live_c")
     self.lead_c = store.get("lead_c")
@@ -94,10 +96,12 @@ class NbaScores
 
     self.items = []
     self.slides = []
+    self.score_slides = []
     self.show_ms = now_ms()
     self.manual = false
     self.cur_slide = 0
     self.turn_game = 0
+    self.pass = 0
   end
 
   def jstr(s, needle, lo, hi)
@@ -310,6 +314,7 @@ class NbaScores
     var n = size(raw_games)
     var items = []
     var slides = []
+    var score_slides = []
     var dim_c = 0x8899AA
     var sub_c = 0x556677
     var is_line = (self.show_stat == "line")
@@ -554,6 +559,7 @@ class NbaScores
         a_line_runs, h_line_runs, mini_score, mini_lead
       ])
 
+      score_slides.push([i, 0])
       slides.push([i, 0])
       if has_lead
         slides.push([i, 1])
@@ -562,6 +568,7 @@ class NbaScores
 
     self.items = items
     self.slides = slides
+    self.score_slides = score_slides
     if size(slides) == 0
       self.cur_slide = 0
     elif self.cur_slide >= size(slides)
@@ -595,11 +602,13 @@ class NbaScores
   def duration()
     var n = size(self.items)
     if !self.loaded || n == 0 return 0 end
+    var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
     if self.mode == "turn"
       var g = self.items[self.turn_game % n]
-      return g[1] ? (2 * self.dwell_ms) : self.dwell_ms
+      return (with_leads && g[1]) ? (2 * self.dwell_ms) : self.dwell_ms
     end
-    var total = size(self.slides) * self.dwell_ms
+    var cnt = with_leads ? size(self.slides) : size(self.score_slides)
+    var total = cnt * self.dwell_ms
     if total > 180000 total = 180000 end
     return total
   end
@@ -614,6 +623,11 @@ class NbaScores
     var n = size(self.items)
     if self.mode == "turn" && n > 0
       self.turn_game = (self.turn_game + 1) % n
+      if self.turn_game == 0
+        self.pass = 1 - self.pass
+      end
+    elif n > 0
+      self.pass = 1 - self.pass
     end
   end
 
@@ -631,18 +645,38 @@ class NbaScores
     if !self.manual
       var el = now_ms() - self.show_ms
       if el < 0 el = 0 end
+      var gi = 0
+      var sub = 0
+      var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
       if self.mode == "turn" && n > 0
-        var gi = self.turn_game % n
-        var sub = (self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1) ? 1 : 0
-        self.cur_slide = 0
-        for si : 0 .. ns - 1
-          if self.slides[si][0] == gi && self.slides[si][1] == sub
-            self.cur_slide = si
-            break
+        gi = self.turn_game % n
+        if with_leads && self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1
+          sub = 1
+        end
+      elif n > 0
+        var stp = int(el / self.dwell_ms)
+        var sl = nil
+        if self.lead_freq == "always"
+          sl = self.slides[stp % ns]
+        elif self.lead_freq == "off"
+          sl = self.score_slides[stp % n]
+        else
+          var idx = stp % (n + ns)
+          if self.pass == 0
+            sl = idx < n ? self.score_slides[idx] : self.slides[idx - n]
+          else
+            sl = idx < ns ? self.slides[idx] : self.score_slides[idx - ns]
           end
         end
-      else
-        self.cur_slide = int(el / self.dwell_ms) % ns
+        gi = sl[0]
+        sub = sl[1]
+      end
+      self.cur_slide = 0
+      for si : 0 .. ns - 1
+        if self.slides[si][0] == gi && self.slides[si][1] == sub
+          self.cur_slide = si
+          break
+        end
       end
     end
 
@@ -741,12 +775,25 @@ class NbaScores
       sub = sl[1]
     elif self.mode == "turn"
       gi = self.turn_game % n
-      if self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1
+      var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
+      if with_leads && self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1
         sub = 1
       end
     elif ns > 0
-      var sidx = int(el / self.dwell_ms) % ns
-      var sl = self.slides[sidx]
+      var stp = int(el / self.dwell_ms)
+      var sl = nil
+      if self.lead_freq == "always"
+        sl = self.slides[stp % ns]
+      elif self.lead_freq == "off"
+        sl = self.score_slides[stp % n]
+      else
+        var idx = stp % (n + ns)
+        if self.pass == 0
+          sl = idx < n ? self.score_slides[idx] : self.slides[idx - n]
+        else
+          sl = idx < ns ? self.slides[idx] : self.score_slides[idx - ns]
+        end
+      end
       gi = sl[0]
       sub = sl[1]
     end
