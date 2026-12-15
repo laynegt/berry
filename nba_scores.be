@@ -19,7 +19,7 @@ import string
 
 class NbaScores
   var url, period, dwell_ms, mode, filter, clutch, fav, show_stat, lead_freq, hide_idle
-  var live_c, lead_c, fg
+  var live_c, live_dim, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, in_clutch
   var items, slides, score_slides
@@ -60,6 +60,10 @@ class NbaScores
     self.lead_freq = store.get("lead_freq")
     self.hide_idle = store.get("hide_idle")
     self.live_c = store.get("live_c")
+    var lr = ((self.live_c >> 16) & 0xFF) * 28 / 100
+    var lg = ((self.live_c >> 8) & 0xFF) * 28 / 100
+    var lb = (self.live_c & 0xFF) * 28 / 100
+    self.live_dim = (lr << 16) | (lg << 8) | lb
     self.lead_c = store.get("lead_c")
     self.fg = settings.get("textColor")
     if self.fg == nil self.fg = 0xFFFFFF end
@@ -865,16 +869,35 @@ class NbaScores
       end
     end
 
-    # Bottom row (y = 15): game progress pips (orange on Score, gold on Top Scorers)
+    # Bottom row (y = 15): status-coded game pips (bright = active, dim = other)
+    # Live = live_c (or red in crunch), Pregame = blue, Finished = white/slate
     if n > 1
       var step = n <= 15 ? 3 : 2
       var pw = step == 3 ? 2 : 1
       var total_w = n * step - 1
       var px0 = (w - total_w) / 2
       if px0 < 0 px0 = 0 end
-      var act_c = sub == 0 ? 0xFF8822 : self.lead_c
       for pi : 0 .. n - 1
-        rect_fill(px0 + pi * step, 15, pw, 1, pi == gi ? act_c : 0x1E2832)
+        var pst = self.items[pi][0]
+        var pc = 0x262B33
+        if pi == gi
+          if pst == 2
+            pc = self.in_clutch ? 0xFF4433 : self.live_c
+          elif pst == 1
+            pc = 0x66CCFF
+          else
+            pc = 0xFFFFFF
+          end
+        else
+          if pst == 2
+            pc = self.live_dim
+          elif pst == 1
+            pc = 0x163860
+          else
+            pc = 0x262B33
+          end
+        end
+        rect_fill(px0 + pi * step, 15, pw, 1, pc)
       end
     end
 
