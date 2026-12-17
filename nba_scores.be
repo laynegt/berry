@@ -833,17 +833,6 @@ class NbaScores
         text(it[14], 6, it[13], it[15])
         text(it[17], 14, it[16], it[18])
       end
-
-      # Pulsing live indicator on row 0 (faster red pulse during crunch time)
-      if it[0] == 2
-        if self.in_clutch
-          if (now_ms() % 600) < 350
-            rect_fill(w - 2, 0, 2, 1, 0xFF3322)
-          end
-        elif (now_ms() % 1000) < 600
-          rect_fill(w - 2, 0, 2, 1, self.live_c)
-        end
-      end
     else
       # Screen 1: Per-Team Top Scorers
       text(1, 6, it[2], it[4])
