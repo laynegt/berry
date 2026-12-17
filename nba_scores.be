@@ -1,7 +1,7 @@
 # @name    NBA Scores
 # @desc    Nightly NBA live score ticker with per-game top scorers from ESPN
 # @author  Antigravity
-# @version 1.3
+# @version 1.4
 # @config  every     number "Refresh"       default=60 min=15 max=300 unit=s help="How often to fetch live scores"
 # @config  dwell     number "Screen time"   default=4 min=2 max=15 unit=s help="Seconds per score or top-scorers screen"
 # @config  mode      select "Cycle mode"    default=cycle options=cycle,turn help="Cycle all games in one turn, or one game per turn"
@@ -10,15 +10,15 @@
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to pin first (e.g. BOS, LAL)"
 # @config  show_stat select "Scorer stats"  default=pts options=pts,line help="Points only (TATUM 31) or full stat line"
 # @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other cycle, every cycle, or off"
+# @config  time24    bool   "24-hour time"  default=false help="Show pregame tipoff times in 24-hour format"
+# @config  dec_sep   select "Decimal separator"  default=period options=period,comma help="Decimal separator for pregame averages"
 # @config  hide_idle bool   "Hide if empty" default=false help="Skip app in rotation when no games match"
-# @config  live_c    color  "Live color"    default=#00E676 group="Colors"
-# @config  lead_c    color  "Scorer color"  default=#FFD54F group="Colors"
 # @config  feed_url  text   "Feed URL"      default="https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard" group="Advanced" help="ESPN NBA scoreboard JSON endpoint"
 
 import string
 
 class NbaScores
-  var url, period, dwell_ms, mode, filter, clutch, fav, show_stat, lead_freq, hide_idle
+  var url, period, dwell_ms, mode, filter, clutch, fav, show_stat, lead_freq, time24, dec_sep, hide_idle
   var live_c, live_dim, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, in_clutch
@@ -58,13 +58,12 @@ class NbaScores
 
     self.show_stat = store.get("show_stat")
     self.lead_freq = store.get("lead_freq")
+    self.time24 = store.get("time24")
+    self.dec_sep = store.get("dec_sep")
     self.hide_idle = store.get("hide_idle")
-    self.live_c = store.get("live_c")
-    var lr = ((self.live_c >> 16) & 0xFF) * 28 / 100
-    var lg = ((self.live_c >> 8) & 0xFF) * 28 / 100
-    var lb = (self.live_c & 0xFF) * 28 / 100
-    self.live_dim = (lr << 16) | (lg << 8) | lb
-    self.lead_c = store.get("lead_c")
+    self.live_c = 0x00E676
+    self.live_dim = 0x004021
+    self.lead_c = 0xFFD54F
     self.fg = settings.get("textColor")
     if self.fg == nil self.fg = 0xFFFFFF end
 
@@ -392,11 +391,20 @@ class NbaScores
       else
         st_top_c = 0x88CCFF
         st_bot_c = 0x557799
-        var tm = re.search("(\\d+:\\d+)\\s*([AP])M", st_txt)
+        var tm = re.search("(\\d+):(\\d+)\\s*([AP])M", st_txt)
         if tm != nil
-          st_top = tm[1]
-          st_bot = tm[2] + "M"
-          mini_st = tm[1] + tm[2] + " ET"
+          if self.time24
+            var hh = int(num(tm[1], 0))
+            if tm[3] == "P" && hh < 12 hh += 12
+            elif tm[3] == "A" && hh == 12 hh = 0 end
+            var hh_s = hh < 10 ? "0" + str(hh) : str(hh)
+            st_top = hh_s + ":" + tm[2]
+            mini_st = st_top + " ET"
+          else
+            st_top = tm[1] + ":" + tm[2]
+            st_bot = tm[3] + "M"
+            mini_st = st_top + tm[3] + " ET"
+          end
         else
           st_top = st_txt != "" ? st_txt : "PRE"
           mini_st = st_top
@@ -471,6 +479,10 @@ class NbaScores
       if st_bot_x < sx st_bot_x = sx end
 
       # Measure 52x16 Top Scorers screen coordinates
+      if self.dec_sep == "comma"
+        if a_pts_s != "" a_pts_s = string.replace(a_pts_s, ".", ",") end
+        if h_pts_s != "" h_pts_s = string.replace(h_pts_s, ".", ",") end
+      end
       var a_disp = a_ln != "" ? a_ln : (gst == 1 ? "PREGAME" : "--")
       var h_disp = h_ln != "" ? h_ln : (gst == 1 ? mini_st : "--")
       var a_pts_w = a_pts_s != "" ? text_ink_width(a_pts_s) : 0
@@ -510,7 +522,10 @@ class NbaScores
                 var tm2 = re.search("([0-9.]+)\\s+([A-Z])", tk)
                 if tm2 != nil
                   if k > 0 runs.push([" ", sub_c]) end
-                  runs.push([tm2[1], k == 0 ? self.lead_c : self.fg])
+
+                  # change decimal separator
+                  var avg_s = self.dec_sep == "comma" ? string.replace(tm2[1], ".", ",") : tm2[1]
+                  runs.push([avg_s, k == 0 ? self.lead_c : self.fg])
                   runs.push([tm2[2], sub_c])
                   k += 1
                 end
