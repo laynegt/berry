@@ -482,20 +482,9 @@ class NbaScores
       end
       var a_disp = a_ln != "" ? a_ln : (gst == 1 ? "PREGAME" : "--")
       var h_disp = h_ln != "" ? h_ln : (gst == 1 ? mini_st : "--")
-      var a_pts_w = a_pts_s != "" ? text_ink_width(a_pts_s) : 0
-      var h_pts_w = h_pts_s != "" ? text_ink_width(h_pts_s) : 0
-      var a_pts_x = w - a_pts_w
-      var h_pts_x = w - h_pts_w
 
       var name_x = 1 + max(text_ink_width(a_tri), text_ink_width(h_tri)) + 2
-      var a_nx = name_x
-      var h_nx = name_x
-      var a_nw = w - a_nx
-      var h_nw = w - h_nx
-      if a_nw < 4 a_nw = 4 end
-      if h_nw < 4 h_nw = 4 end
-      var a_nscroll = text_ink_width(a_disp) > a_nw
-      var h_nscroll = text_ink_width(h_disp) > h_nw
+      var name_w = max(4, w - name_x)
 
       # create full stat line runs
       var a_line_runs = nil
@@ -573,10 +562,9 @@ class NbaScores
         gst, has_lead, a_tri, h_tri, a_col, h_col, # 0..5
         a_val, h_val, a_val_x, h_val_x, a_val_c, h_val_c, # 6..11
         div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c, # 12..18
-        a_disp, h_disp, a_pts_s, h_pts_s, a_pts_x, h_pts_x, # 19..24
-        a_nx, a_nw, a_nscroll, h_nx, h_nw, h_nscroll, # 25..30
-        a_line_runs, h_line_runs, mini_score, mini_lead, # 31..34
-        win, win_x # 35..36
+        name_x, name_w, # 19..20
+        a_line_runs, h_line_runs, mini_score, mini_lead, # 21..24
+        win, win_x # 25..26
       ])
 
       score_slides.push([i, 0])
@@ -837,9 +825,9 @@ class NbaScores
     if h < 16
       # 32x8 compact ticker
       if sub == 0
-        scroll_text(0, 6, w, it[33], self.fg, self.mini_scroll_opts)
+        scroll_text(0, 6, w, it[23], self.fg, self.mini_scroll_opts)
       else
-        scroll_text(0, 6, w, it[34], self.fg, self.mini_scroll_opts)
+        scroll_text(0, 6, w, it[24], self.fg, self.mini_scroll_opts)
       end
       return
     end
@@ -854,9 +842,9 @@ class NbaScores
       if it[7] != "" text(it[9], 14, it[7], it[11]) end
 
       # Small white left-pointing triangle next to winning score on Final games
-      if it[35] > 0 && it[36] >= 0
-        var cy = it[35] == 1 ? 3 : 11
-        var wx = it[36]
+      if it[25] > 0 && it[26] >= 0
+        var cy = it[25] == 1 ? 3 : 11
+        var wx = it[26]
         pixel(wx, cy, 0xFFFFFF)
         line(wx + 1, cy - 1, wx + 1, cy + 1, 0xFFFFFF)
       end
@@ -876,9 +864,9 @@ class NbaScores
       text(1, 6, it[2], it[4])
       text(1, 14, it[3], it[5])
 
-      if it[31] != nil
-        scroll_text(it[25], 6, it[26], it[31], self.fg, self.name_scroll_opts)
-        scroll_text(it[28], 14, it[29], it[32], self.fg, self.name_scroll_opts)
+      if it[21] != nil
+        scroll_text(it[19], 6, it[20], it[21], self.fg, self.name_scroll_opts)
+        scroll_text(it[19], 14, it[20], it[22], self.fg, self.name_scroll_opts)
       end
     end
 
