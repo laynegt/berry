@@ -640,17 +640,25 @@ class NbaScores
     end
   end
 
+  # TC002 knob navigation:
+  # - left / right: step backward / forward through all slides (scores + top scorers)
+  # - press: toggle Score <-> Top Scorers for the current game (or force refresh if none)
+  # Entering manual mode pauses auto-cycling until the app rotates out (on_hide).
   def on_knob(event)
     var ns = size(self.slides)
     var n = size(self.items)
+    # Ignore long-press / release so built-in clock actions still work
     if event != "right" && event != "left" && event != "press"
       return false
     end
+    # While loading or when no games are listed, pressing the knob forces a refresh
     if ns == 0
       if event == "press" self.ticks = 0 end
       return true
     end
 
+    # On first knob input, sync cur_slide to whatever (game, sub-screen) auto-cycling
+    # is currently showing so manual stepping continues smoothly from the visible frame.
     if !self.manual
       var el = now_ms() - self.show_ms
       if el < 0 el = 0 end
@@ -658,6 +666,7 @@ class NbaScores
       var sub = 0
       var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
       if self.mode == "turn" && n > 0
+        # Mirror draw()'s turn-mode logic to see if we're on score (0) or top scorers (1)
         gi = self.turn_game % n
         if with_leads && self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1
           sub = 1
@@ -680,6 +689,7 @@ class NbaScores
         gi = sl[0]
         sub = sl[1]
       end
+      # Locate (gi, sub) inside the full self.slides list (which always includes all games)
       self.cur_slide = 0
       for si : 0 .. ns - 1
         if self.slides[si][0] == gi && self.slides[si][1] == sub
@@ -690,14 +700,18 @@ class NbaScores
     end
 
     if event == "right"
+      # Advance to the next slide (wraps around)
       self.cur_slide = (self.cur_slide + 1) % ns
       self.manual = true
       return true
     elif event == "left"
+      # Step back to the previous slide (wraps around)
       self.cur_slide = (self.cur_slide + ns - 1) % ns
       self.manual = true
       return true
     else
+      # Press: flip between Score (0) and Top Scorers (1) for the current game;
+      # if this game has no alternate screen, trigger an immediate data refresh instead.
       var cur = self.slides[self.cur_slide % ns]
       var next_sub = 1 - cur[1]
       var found = false
