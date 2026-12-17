@@ -8,7 +8,6 @@
 # @config  filter    select "Games"         default=all options=all,live,final help="Show all games, live only, or finals only"
 # @config  clutch    bool   "Crunch focus"  default=true help="Only cycle active Q4 (<=2m, <=9pt) or OT games"
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to pin first (e.g. BOS, LAL)"
-# @config  show_stat select "Scorer stats"  default=pts options=pts,line help="Points only (TATUM 31) or full stat line"
 # @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other cycle, every cycle, or off"
 # @config  time24    bool   "24-hour time"  default=false help="Show pregame tipoff times in 24-hour format"
 # @config  dec_sep   select "Decimal separator"  default=period options=period,comma help="Decimal separator for pregame averages"
@@ -18,7 +17,7 @@
 import string
 
 class NbaScores
-  var url, period, dwell_ms, mode, filter, clutch, fav, show_stat, lead_freq, time24, dec_sep, hide_idle
+  var url, period, dwell_ms, mode, filter, clutch, fav, lead_freq, time24, dec_sep, hide_idle
   var live_c, live_dim, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, in_clutch
@@ -56,7 +55,6 @@ class NbaScores
       self.fav = ""
     end
 
-    self.show_stat = store.get("show_stat")
     self.lead_freq = store.get("lead_freq")
     self.time24 = store.get("time24")
     self.dec_sep = store.get("dec_sep")
@@ -320,7 +318,6 @@ class NbaScores
     var score_slides = []
     var dim_c = 0x8899AA
     var sub_c = 0x556677
-    var is_line = (self.show_stat == "line")
 
     for i : 0 .. n - 1
       var r = raw_games[i]
@@ -493,53 +490,52 @@ class NbaScores
       var name_x = 1 + max(text_ink_width(a_tri), text_ink_width(h_tri)) + 2
       var a_nx = name_x
       var h_nx = name_x
-      var a_nw = is_line ? (w - a_nx) : ((a_pts_s != "" ? a_pts_x - 2 : w) - a_nx)
-      var h_nw = is_line ? (w - h_nx) : ((h_pts_s != "" ? h_pts_x - 2 : w) - h_nx)
+      var a_nw = w - a_nx
+      var h_nw = w - h_nx
       if a_nw < 4 a_nw = 4 end
       if h_nw < 4 h_nw = 4 end
       var a_nscroll = text_ink_width(a_disp) > a_nw
       var h_nscroll = text_ink_width(h_disp) > h_nw
 
-      # Optional full stat line runs for show_stat == "line"
+      # create full stat line runs
       var a_line_runs = nil
       var h_line_runs = nil
-      if is_line
-        var lruns = [nil, nil]
-        for side : 0 .. 1
-          var ln = side == 0 ? a_ln : h_ln
-          var disp = side == 0 ? a_disp : h_disp
-          var ps = side == 0 ? a_pts_s : h_pts_s
-          var rl = side == 0 ? a_raw_l : h_raw_l
-          if ln == ""
-            lruns[side] = [[disp, dim_c]]
-          else
-            var runs = [[ln + " ", self.fg]]
-            var toks = rl != "" ? re.matchall("[0-9.]+\\s+[A-Z]+", string.toupper(rl)) : nil
-            if toks != nil && size(toks) > 0
-              var k = 0
-              for tk : toks
-                if k >= 3 break end
-                var tm2 = re.search("([0-9.]+)\\s+([A-Z])", tk)
-                if tm2 != nil
-                  if k > 0 runs.push([" ", sub_c]) end
+      
+      var lruns = [nil, nil]
+      for side : 0 .. 1
+        var ln = side == 0 ? a_ln : h_ln
+        var disp = side == 0 ? a_disp : h_disp
+        var ps = side == 0 ? a_pts_s : h_pts_s
+        var rl = side == 0 ? a_raw_l : h_raw_l
+        if ln == ""
+          lruns[side] = [[disp, dim_c]]
+        else
+          var runs = [[ln + " ", self.fg]]
+          var toks = rl != "" ? re.matchall("[0-9.]+\\s+[A-Z]+", string.toupper(rl)) : nil
+          if toks != nil && size(toks) > 0
+            var k = 0
+            for tk : toks
+              if k >= 3 break end
+              var tm2 = re.search("([0-9.]+)\\s+([A-Z])", tk)
+              if tm2 != nil
+                if k > 0 runs.push([" ", sub_c]) end
 
-                  # change decimal separator
-                  var avg_s = self.dec_sep == "comma" ? string.replace(tm2[1], ".", ",") : tm2[1]
-                  runs.push([avg_s, k == 0 ? self.lead_c : self.fg])
-                  runs.push([tm2[2], sub_c])
-                  k += 1
-                end
+                # change decimal separator
+                var avg_s = self.dec_sep == "comma" ? string.replace(tm2[1], ".", ",") : tm2[1]
+                runs.push([avg_s, k == 0 ? self.lead_c : self.fg])
+                runs.push([tm2[2], sub_c])
+                k += 1
               end
-            else
-              runs.push([ps, self.lead_c])
-              runs.push(["P", sub_c])
             end
-            lruns[side] = runs
+          else
+            runs.push([ps, self.lead_c])
+            runs.push(["P", sub_c])
           end
+          lruns[side] = runs
         end
-        a_line_runs = lruns[0]
-        h_line_runs = lruns[1]
       end
+      a_line_runs = lruns[0]
+      h_line_runs = lruns[1]
 
       # Pre-build 32x8 mini scroll runs
       var mini_score = nil
@@ -574,13 +570,13 @@ class NbaScores
       end
 
       items.push([
-        gst, has_lead, a_tri, h_tri, a_col, h_col,
-        a_val, h_val, a_val_x, h_val_x, a_val_c, h_val_c,
-        div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c,
-        a_disp, h_disp, a_pts_s, h_pts_s, a_pts_x, h_pts_x,
-        a_nx, a_nw, a_nscroll, h_nx, h_nw, h_nscroll,
-        a_line_runs, h_line_runs, mini_score, mini_lead,
-        win, win_x
+        gst, has_lead, a_tri, h_tri, a_col, h_col, # 0..5
+        a_val, h_val, a_val_x, h_val_x, a_val_c, h_val_c, # 6..11
+        div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c, # 12..18
+        a_disp, h_disp, a_pts_s, h_pts_s, a_pts_x, h_pts_x, # 19..24
+        a_nx, a_nw, a_nscroll, h_nx, h_nw, h_nscroll, # 25..30
+        a_line_runs, h_line_runs, mini_score, mini_lead, # 31..34
+        win, win_x # 35..36
       ])
 
       score_slides.push([i, 0])
@@ -883,20 +879,6 @@ class NbaScores
       if it[31] != nil
         scroll_text(it[25], 6, it[26], it[31], self.fg, self.name_scroll_opts)
         scroll_text(it[28], 14, it[29], it[32], self.fg, self.name_scroll_opts)
-      else
-        if it[27]
-          scroll_text(it[25], 6, it[26], it[19], self.fg, self.name_scroll_opts)
-        else
-          text(it[25], 6, it[19], self.fg)
-        end
-        if it[21] != "" text(it[23], 6, it[21], self.lead_c) end
-
-        if it[30]
-          scroll_text(it[28], 14, it[29], it[20], self.fg, self.name_scroll_opts)
-        else
-          text(it[28], 14, it[20], self.fg)
-        end
-        if it[22] != "" text(it[24], 14, it[22], self.lead_c) end
       end
     end
 
