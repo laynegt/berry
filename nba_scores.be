@@ -4,7 +4,6 @@
 # @version 1.4
 # @config  every     number "Refresh"       default=60 min=15 max=300 unit=s help="How often to fetch live scores"
 # @config  dwell     number "Screen time"   default=4 min=2 max=15 unit=s help="Seconds per score or top-scorers screen"
-# @config  mode      select "Cycle mode"    default=cycle options=cycle,turn help="Cycle all games in one turn, or one game per turn"
 # @config  filter    select "Games"         default=all options=all,live,final help="Show all games, live only, or finals only"
 # @config  clutch    bool   "Crunch focus"  default=true help="Only cycle active Q4 (<=2m, <=9pt) or OT games"
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to pin first (e.g. BOS, LAL)"
@@ -17,12 +16,12 @@
 import string
 
 class NbaScores
-  var url, period, dwell_ms, mode, filter, clutch, fav, lead_freq, time24, dec_sep, hide_idle
+  var url, period, dwell_ms, filter, clutch, fav, lead_freq, time24, dec_sep, hide_idle
   var live_c, live_dim, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, in_clutch
   var items, slides, score_slides
-  var show_ms, manual, cur_slide, turn_game, pass
+  var show_ms, manual, cur_slide, pass
 
   def init()
     var u = store.get("feed_url")
@@ -33,7 +32,6 @@ class NbaScores
 
     self.period = max(15, int(store.get("every")))
     self.dwell_ms = max(2, int(store.get("dwell"))) * 1000
-    self.mode = store.get("mode")
     self.filter = store.get("filter")
     self.clutch = store.get("clutch")
 
@@ -101,7 +99,6 @@ class NbaScores
     self.show_ms = now_ms()
     self.manual = false
     self.cur_slide = 0
-    self.turn_game = 0
     self.pass = 0
   end
 
@@ -559,12 +556,12 @@ class NbaScores
       end
 
       items.push([
-        gst, has_lead, a_tri, h_tri, a_col, h_col, # 0..5
-        a_val, h_val, a_val_x, h_val_x, a_val_c, h_val_c, # 6..11
-        div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c, # 12..18
-        name_x, name_w, # 19..20
-        a_line_runs, h_line_runs, mini_score, mini_lead, # 21..24
-        win, win_x # 25..26
+        gst, a_tri, h_tri, a_col, h_col, # 0..4
+        a_val, h_val, a_val_x, h_val_x, a_val_c, h_val_c, # 5..10
+        div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c, # 11..17
+        name_x, name_w, # 18..19
+        a_line_runs, h_line_runs, mini_score, mini_lead, # 20..23
+        win, win_x # 24..25
       ])
 
       score_slides.push([i, 0])
@@ -581,11 +578,6 @@ class NbaScores
       self.cur_slide = 0
     elif self.cur_slide >= size(slides)
       self.cur_slide = 0
-    end
-    if n == 0
-      self.turn_game = 0
-    elif self.turn_game >= n
-      self.turn_game = 0
     end
   end
 
@@ -611,10 +603,6 @@ class NbaScores
     var n = size(self.items)
     if !self.loaded || n == 0 return 0 end
     var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
-    if self.mode == "turn"
-      var g = self.items[self.turn_game % n]
-      return (with_leads && g[1]) ? (2 * self.dwell_ms) : self.dwell_ms
-    end
     var cnt = with_leads ? size(self.slides) : size(self.score_slides)
     var total = cnt * self.dwell_ms
     if total > 180000 total = 180000 end
@@ -629,12 +617,7 @@ class NbaScores
   def on_hide()
     self.manual = false
     var n = size(self.items)
-    if self.mode == "turn" && n > 0
-      self.turn_game = (self.turn_game + 1) % n
-      if self.turn_game == 0
-        self.pass = 1 - self.pass
-      end
-    elif n > 0
+    if n > 0
       self.pass = 1 - self.pass
     end
   end
@@ -663,14 +646,7 @@ class NbaScores
       if el < 0 el = 0 end
       var gi = 0
       var sub = 0
-      var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
-      if self.mode == "turn" && n > 0
-        # Mirror draw()'s turn-mode logic to see if we're on score (0) or top scorers (1)
-        gi = self.turn_game % n
-        if with_leads && self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1
-          sub = 1
-        end
-      elif n > 0
+      if n > 0
         var stp = int(el / self.dwell_ms)
         var sl = nil
         if self.lead_freq == "always"
@@ -795,12 +771,6 @@ class NbaScores
       var sl = self.slides[self.cur_slide % ns]
       gi = sl[0]
       sub = sl[1]
-    elif self.mode == "turn"
-      gi = self.turn_game % n
-      var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
-      if with_leads && self.items[gi][1] && (int(el / self.dwell_ms) % 2) == 1
-        sub = 1
-      end
     elif ns > 0
       var stp = int(el / self.dwell_ms)
       var sl = nil
@@ -825,9 +795,9 @@ class NbaScores
     if h < 16
       # 32x8 compact ticker
       if sub == 0
-        scroll_text(0, 6, w, it[23], self.fg, self.mini_scroll_opts)
+        scroll_text(0, 6, w, it[22], self.fg, self.mini_scroll_opts)
       else
-        scroll_text(0, 6, w, it[24], self.fg, self.mini_scroll_opts)
+        scroll_text(0, 6, w, it[23], self.fg, self.mini_scroll_opts)
       end
       return
     end
@@ -835,38 +805,38 @@ class NbaScores
     # 52x16 layout
     if sub == 0
       # Screen 0: Game Scoreboard
-      text(1, 6, it[2], it[4])
-      text(1, 14, it[3], it[5])
+      text(1, 6, it[1], it[3])
+      text(1, 14, it[2], it[4])
 
-      if it[6] != "" text(it[8], 6, it[6], it[10]) end
-      if it[7] != "" text(it[9], 14, it[7], it[11]) end
+      if it[5] != "" text(it[7], 6, it[5], it[9]) end
+      if it[6] != "" text(it[8], 14, it[6], it[10]) end
 
       # Small white left-pointing triangle next to winning score on Final games
-      if it[25] > 0 && it[26] >= 0
-        var cy = it[25] == 1 ? 3 : 11
-        var wx = it[26]
+      if it[24] > 0 && it[25] >= 0
+        var cy = it[24] == 1 ? 3 : 11
+        var wx = it[25]
         pixel(wx, cy, 0xFFFFFF)
         line(wx + 1, cy - 1, wx + 1, cy + 1, 0xFFFFFF)
       end
 
-      if it[12] >= 0
-        line(it[12], 1, it[12], 13, 0x1A222C)
+      if it[11] >= 0
+        line(it[11], 1, it[11], 13, 0x1A222C)
       end
 
-      if it[16] == ""
-        text(it[14], 10, it[13], it[15])
+      if it[15] == ""
+        text(it[13], 10, it[12], it[14])
       else
-        text(it[14], 6, it[13], it[15])
-        text(it[17], 14, it[16], it[18])
+        text(it[13], 6, it[12], it[14])
+        text(it[16], 14, it[15], it[17])
       end
     else
       # Screen 1: Per-Team Top Scorers
-      text(1, 6, it[2], it[4])
-      text(1, 14, it[3], it[5])
+      text(1, 6, it[1], it[3])
+      text(1, 14, it[2], it[4])
 
-      if it[21] != nil
-        scroll_text(it[19], 6, it[20], it[21], self.fg, self.name_scroll_opts)
-        scroll_text(it[19], 14, it[20], it[22], self.fg, self.name_scroll_opts)
+      if it[20] != nil
+        scroll_text(it[18], 6, it[19], it[20], self.fg, self.name_scroll_opts)
+        scroll_text(it[18], 14, it[19], it[21], self.fg, self.name_scroll_opts)
       end
     end
 
