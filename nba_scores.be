@@ -387,8 +387,6 @@ class NbaScores
           st_bot_c = 0xFFAA00
           mini_st = "F/" + om[1]
         else
-          st_bot = str(i + 1) + "/" + str(n)
-          st_bot_c = sub_c
           mini_st = "FINAL"
         end
       else
