@@ -394,15 +394,9 @@ class NbaScores
         st_bot_c = 0x557799
         var tm = re.search("(\\d+:\\d+)\\s*([AP])M", st_txt)
         if tm != nil
-          var short_t = tm[1] + tm[2]
-          if text_ink_width(short_t) <= 17
-            st_top = short_t
-            st_bot = "ET"
-          else
-            st_top = tm[1]
-            st_bot = tm[2] + "M"
-          end
-          mini_st = short_t + " ET"
+          st_top = tm[1]
+          st_bot = tm[2] + "M"
+          mini_st = tm[1] + tm[2] + " ET"
         else
           st_top = st_txt != "" ? st_txt : "PRE"
           mini_st = st_top
@@ -434,7 +428,7 @@ class NbaScores
       # Measure 52x16 Score screen coordinates
       var tri_end = 1 + max(text_ink_width(a_tri), text_ink_width(h_tri))
       var st_w = max(text_ink_width(st_top), st_bot != "" ? text_ink_width(st_bot) : 0)
-      var r_col = max(15, st_w + 1)
+      var r_col = max(15, st_w)
       if r_col > w - tri_end - 8
         r_col = max(12, w - tri_end - 8)
       end
@@ -457,42 +451,16 @@ class NbaScores
       var h_val_x = score_r - h_vw
 
       if gst == 1
-        var a_di = string.find(a_val, "-", 0)
-        var h_di = string.find(h_val, "-", 0)
-        if a_di > 0 && h_di > 0
-          var a_pre = text_width(a_val[0 .. a_di - 1])
-          var h_pre = text_width(h_val[0 .. h_di - 1])
-          var a_post = a_vw - a_pre
-          var h_post = h_vw - h_pre
-          var max_pre = max(a_pre, h_pre)
-          var max_post = max(a_post, h_post)
-          var tot_w = max_pre + max_post
-          if tot_w > score_r - (tri_end + 1)
-            if tot_w <= (sx - 1) - (tri_end + 1)
-              div_x = -1
-              score_r = sx - 1
-            else
-              a_val = ""
-              h_val = ""
-            end
-          end
-          if a_val != ""
-            var dash_x = score_r - max_post
-            a_val_x = dash_x - a_pre
-            h_val_x = dash_x - h_pre
-          end
-        else
-          var max_vw = max(a_vw, h_vw)
-          if max_vw > score_r - (tri_end + 1)
-            if max_vw <= (sx - 1) - (tri_end + 1)
-              div_x = -1
-              score_r = sx - 1
-              a_val_x = score_r - a_vw
-              h_val_x = score_r - h_vw
-            else
-              a_val = ""
-              h_val = ""
-            end
+        var max_vw = max(a_vw, h_vw)
+        if max_vw > score_r - (tri_end + 1)
+          if max_vw <= (sx - 1) - (tri_end + 1)
+            div_x = -1
+            score_r = sx - 1
+            a_val_x = score_r - a_vw
+            h_val_x = score_r - h_vw
+          else
+            a_val = ""
+            h_val = ""
           end
         end
       end
