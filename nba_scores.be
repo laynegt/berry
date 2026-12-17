@@ -444,20 +444,58 @@ class NbaScores
 
       var a_vw = a_val != "" ? text_ink_width(a_val) : 0
       var h_vw = h_val != "" ? text_ink_width(h_val) : 0
-      var max_vw = max(a_vw, h_vw)
-      if gst == 1 && max_vw > score_r - (tri_end + 1)
-        if max_vw <= (sx - 1) - (tri_end + 1)
-          div_x = -1
-          score_r = sx - 1
-        else
-          a_val = ""
-          h_val = ""
-          a_vw = 0
-          h_vw = 0
+      var win = 0
+      var win_x = -1
+      if gst == 3 && a_sc != h_sc
+        win = a_sc > h_sc ? 1 : 2
+        if score_r - 3 - max(a_vw, h_vw) >= tri_end + 1
+          score_r -= 3
+          win_x = score_r + 1
         end
       end
       var a_val_x = score_r - a_vw
       var h_val_x = score_r - h_vw
+
+      if gst == 1
+        var a_di = string.find(a_val, "-", 0)
+        var h_di = string.find(h_val, "-", 0)
+        if a_di > 0 && h_di > 0
+          var a_pre = text_width(a_val[0 .. a_di - 1])
+          var h_pre = text_width(h_val[0 .. h_di - 1])
+          var a_post = a_vw - a_pre
+          var h_post = h_vw - h_pre
+          var max_pre = max(a_pre, h_pre)
+          var max_post = max(a_post, h_post)
+          var tot_w = max_pre + max_post
+          if tot_w > score_r - (tri_end + 1)
+            if tot_w <= (sx - 1) - (tri_end + 1)
+              div_x = -1
+              score_r = sx - 1
+            else
+              a_val = ""
+              h_val = ""
+            end
+          end
+          if a_val != ""
+            var dash_x = score_r - max_post
+            a_val_x = dash_x - a_pre
+            h_val_x = dash_x - h_pre
+          end
+        else
+          var max_vw = max(a_vw, h_vw)
+          if max_vw > score_r - (tri_end + 1)
+            if max_vw <= (sx - 1) - (tri_end + 1)
+              div_x = -1
+              score_r = sx - 1
+              a_val_x = score_r - a_vw
+              h_val_x = score_r - h_vw
+            else
+              a_val = ""
+              h_val = ""
+            end
+          end
+        end
+      end
 
       var st_top_x = sx + (w - sx - text_ink_width(st_top)) / 2
       if st_top_x < sx st_top_x = sx end
@@ -558,7 +596,8 @@ class NbaScores
         div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c,
         a_disp, h_disp, a_pts_s, h_pts_s, a_pts_x, h_pts_x,
         a_nx, a_nw, a_nscroll, h_nx, h_nw, h_nscroll,
-        a_line_runs, h_line_runs, mini_score, mini_lead
+        a_line_runs, h_line_runs, mini_score, mini_lead,
+        win, win_x
       ])
 
       score_slides.push([i, 0])
@@ -820,6 +859,14 @@ class NbaScores
 
       if it[6] != "" text(it[8], 6, it[6], it[10]) end
       if it[7] != "" text(it[9], 14, it[7], it[11]) end
+
+      # Small white left-pointing triangle next to winning score on Final games
+      if it[35] > 0 && it[36] >= 0
+        var cy = it[35] == 1 ? 3 : 11
+        var wx = it[36]
+        pixel(wx, cy, 0xFFFFFF)
+        line(wx + 1, cy - 1, wx + 1, cy + 1, 0xFFFFFF)
+      end
 
       if it[12] >= 0
         line(it[12], 1, it[12], 13, 0x1A222C)
