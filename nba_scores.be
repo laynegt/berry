@@ -8,7 +8,7 @@
 # @config  clutch    bool   "Crunch focus"  default=true help="Only cycle active Q4 (<=2m, <=9pt) or OT games"
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to pin first (e.g. BOS, LAL)"
 # @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other cycle, every cycle, or off"
-# @config  time24    bool   "24-hour time"  default=false help="Show pregame tipoff times in 24-hour format"
+# @config  time_fmt  select "Time format"   default=12-hour options=12-hour,24-hour help="Time format for tipoff times"
 # @config  dec_sep   select "Decimal separator"  default=period options=period,comma help="Decimal separator for pregame averages"
 # @config  hide_idle bool   "Hide if empty" default=false help="Skip app in rotation when no games match"
 # @config  feed_url  text   "Feed URL"      default="https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard" group="Advanced" help="ESPN NBA scoreboard JSON endpoint"
@@ -54,7 +54,7 @@ class NbaScores
     end
 
     self.lead_freq = store.get("lead_freq") # "always", "alt", or "off"
-    self.time24 = store.get("time24")
+    self.time24 = store.get("time_fmt") == "24-hour"
     self.dec_sep = store.get("dec_sep")
     self.hide_idle = store.get("hide_idle")
     self.live_c = 0x00E676
