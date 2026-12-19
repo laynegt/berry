@@ -630,12 +630,18 @@ class NbaScores
   def auto_slide(stp)
     var nc = size(self.cyc_scores)
     var ns = size(self.cyc_slides)
+
+    # If the lead_freq is "always" or "off", then we only show one type of slide, so just wrap around that list.
     if self.lead_freq == "always"
       return self.cyc_slides[stp % ns]
     elif self.lead_freq == "off"
       return self.cyc_scores[stp % nc]
     end
+
     var idx = stp % (nc + ns)
+
+    # If the first pass is showing scores, then the second pass shows top scorers;
+    # otherwise the first pass shows top scorers, then the second pass shows scores.
     if self.pass == 0
       return idx < nc ? self.cyc_scores[idx] : self.cyc_slides[idx - nc]
     end
