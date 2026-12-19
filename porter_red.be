@@ -1,6 +1,6 @@
 # @name    Porter Red Line
-# @desc    Live MBTA Red Line departures from Porter Square and active alerts
-# @version 1.1
+# @desc    Live MBTA Red Line departures, animated station map, and active alerts
+# @version 1.2
 # @config  stop   text   "Stop ID"         default="place-portr" help="MBTA stop ID (place-portr = Porter Square)"
 # @config  dir    select "Direction"       default=both options=both,south,north
 # @config  branch bool   "Show A/B"        default=true help="Label Ashmont (A) and Braintree (B) trains"
@@ -12,11 +12,12 @@
 import json
 
 class PorterRed
-  var url, alert_url, dir, branch, walk, period, minsev, tint, fg
-  var sb, nb, sb_runs, nb_runs, sb_runs_off, nb_runs_off, hdr_runs
+  var url, alert_url, veh_url, dir, branch, walk, period, minsev, tint, fg
+  var sb, nb, sb_runs, nb_runs, hdr_runs
   var alerts, alerts_loaded, max_sev, no_alert_hdr, no_alert_msg, alert_wait
-  var ticks, alert_ticks, cd_ticks, in_flight, alert_in_flight, loaded, page, view
-  var opts, alert_opts, scroll_opts
+  var trains, veh_loaded, st_lats, st_lons, map_start, home_local, map_step, st_xs, st_lbls
+  var ticks, alert_ticks, veh_ticks, cd_ticks, in_flight, alert_in_flight, veh_in_flight
+  var loaded, page, view, opts, alert_opts, veh_opts, scroll_opts
 
   def init()
     var stop = store.get("stop")
@@ -47,6 +48,9 @@ class PorterRed
                      "&sort=-severity&fields%5Balert%5D=header,short_header,effect,severity" +
                      "&page%5Blimit%5D=10"
 
+    self.veh_url = "https://api-v3.mbta.com/vehicles?filter%5Broute%5D=Red" +
+                   "&fields%5Bvehicle%5D=current_status,direction_id,latitude,longitude"
+
     var title = stop == "place-portr" ? "PORTER " : "RED "
     if self.dir == "south"
       self.hdr_runs = [[title, self.fg], ["SB", 0xFF5544]]
@@ -54,28 +58,65 @@ class PorterRed
       self.hdr_runs = [[title, self.fg], ["NB", 0xFF8855]]
     end
 
+    # Red Line trunk stations (0=Alewife .. 12=JFK/UMass)
+    var st_ids = ["place-alfcl", "place-davis", "place-portr", "place-harsq", "place-cntsq",
+                  "place-knncl", "place-chmnl", "place-pktrm", "place-dwnxg", "place-sstat",
+                  "place-brdwy", "place-andrw", "place-jfk"]
+    var st_chs = ["A", "D", "P", "H", "C", "K", "M", "P", "X", "S", "B", "A", "J"]
+    self.st_lats = [42.3958, 42.3967, 42.3884, 42.3734, 42.3655,
+                    42.3625, 42.3612, 42.3564, 42.3555, 42.3523,
+                    42.3426, 42.3302, 42.3207]
+    self.st_lons = [-71.1413, -71.1218, -71.1191, -71.1190, -71.1038,
+                    -71.0862, -71.0706, -71.0624, -71.0602, -71.0552,
+                    -71.0570, -71.0577, -71.0524]
+
+    var home_idx = 2
+    for i : 0 .. size(st_ids) - 1
+      if st_ids[i] == stop
+        home_idx = i
+        break
+      end
+    end
+    self.map_start = clamp(home_idx - 2, 0, 7)
+    self.home_local = home_idx - self.map_start
+    var w = width()
+    self.map_step = (w - 5) / 5.0
+    self.st_xs = []
+    self.st_lbls = []
+    for i : 0 .. 5
+      var sx = int(2.0 + i * self.map_step + 0.5)
+      self.st_xs.push(sx)
+      var ch = st_chs[self.map_start + i]
+      var cw = text_ink_width(ch)
+      var lx = clamp(sx - cw / 2, 0, w - cw)
+      self.st_lbls.push([ch, lx, self.fg])
+    end
+
     self.sb = []
     self.nb = []
     self.sb_runs = [["...", 0x666666]]
     self.nb_runs = [["...", 0x666666]]
-    self.sb_runs_off = self.sb_runs
-    self.nb_runs_off = self.nb_runs
     self.alerts = []
     self.alerts_loaded = false
     self.max_sev = 0
     self.no_alert_hdr = [["RED LINE", self.fg]]
     self.no_alert_msg = [["NO ALERTS", 0x00E676]]
     self.alert_wait = [["LOADING...", 0x666666]]
+    self.trains = []
+    self.veh_loaded = false
     self.ticks = 0
     self.alert_ticks = 0
+    self.veh_ticks = 0
     self.cd_ticks = 0
     self.in_flight = false
     self.alert_in_flight = false
+    self.veh_in_flight = false
     self.loaded = false
     self.page = 0
     self.view = 0
     self.opts = {"cap": 24576}
     self.alert_opts = {"cap": 8192}
+    self.veh_opts = {"cap": 16384}
     self.scroll_opts = {"mode": "wrap", "speed": 115, "holdMs": 800, "gap": 12, "repeat": 1}
   end
 
@@ -220,8 +261,101 @@ class PorterRed
     self.alerts = built
     self.max_sev = top_sev
     self.alerts_loaded = true
-    var total = n > 0 ? n + 1 : 2
+    var total = 2 + (n > 0 ? n : 1)
     if self.view >= total self.view = 0 end
+  end
+
+  def on_vehicles(body, status)
+    self.veh_in_flight = false
+    if body == nil || status != 200 return end
+    var doc = json.load(body)
+    if !isinstance(doc, map) return end
+    var data = doc.find("data")
+    if !isinstance(data, list) return end
+
+    var now = now_ms()
+    var prev_x = {}
+    for old : self.trains
+      var dt = now - old[4]
+      var fx = old[3]
+      if dt < 2500
+        var u = dt / 2500.0
+        fx = old[2] + (old[3] - old[2]) * (1.0 - (1.0 - u) * (1.0 - u))
+      elif old[5] > 0
+        var drift = (dt - 2500) * 0.00022
+        fx = old[1] == 0 ? min(old[3] + drift, old[6]) : max(old[3] - drift, old[6])
+      end
+      prev_x[old[0]] = [old[1], fx]
+    end
+
+    var out = []
+    for v : data
+      if size(out) >= 14 break end
+      if !isinstance(v, map) continue end
+      var vid = v.find("id")
+      var attr = v.find("attributes")
+      var rel = v.find("relationships")
+      if vid == nil || !isinstance(attr, map) || !isinstance(rel, map) continue end
+      var st_rel = rel.find("stop")
+      if !isinstance(st_rel, map) continue end
+      var st_dat = st_rel.find("data")
+      if !isinstance(st_dat, map) continue end
+      var stop_id = st_dat.find("id")
+      if stop_id == nil continue end
+
+      var s_idx = -1
+      if stop_id == "70061" || stop_id == "Alewife-01" || stop_id == "Alewife-02"
+        s_idx = 0
+      elif stop_id == "70095" || stop_id == "70096"
+        s_idx = 12
+      else
+        var sid = int(num(stop_id, 0))
+        if sid >= 70063 && sid <= 70086
+          s_idx = (sid - 70061) / 2
+        end
+      end
+      if s_idx < 0 continue end
+
+      var dir = attr.find("direction_id")
+      if dir != 0 && dir != 1 continue end
+      var cst = attr.find("current_status")
+      var st = 2
+      if cst == "STOPPED_AT" st = 0
+      elif cst == "INCOMING_AT" st = 1 end
+
+      var fpos = 0.0 + s_idx
+      if st > 0
+        var p_idx = dir == 0 ? s_idx - 1 : s_idx + 1
+        var vlat = num(attr.find("latitude"))
+        var vlon = num(attr.find("longitude"))
+        if p_idx >= 0 && p_idx <= 12 && vlat != nil && vlon != nil
+          var dlat = self.st_lats[s_idx] - self.st_lats[p_idx]
+          var dlon = self.st_lons[s_idx] - self.st_lons[p_idx]
+          var den = dlat * dlat + dlon * dlon
+          var frac = den > 0.0 ? ((vlat - self.st_lats[p_idx]) * dlat + (vlon - self.st_lons[p_idx]) * dlon) / den : 0.5
+          frac = st == 1 ? clamp(frac, 0.72, 0.92) : clamp(frac, 0.08, 0.90)
+          fpos = p_idx + (s_idx - p_idx) * frac
+        else
+          var off = st == 1 ? 0.20 : 0.48
+          fpos = s_idx + (dir == 0 ? -off : off)
+        end
+      end
+
+      var loc = fpos - self.map_start
+      if loc < -0.35 || loc > 5.35 continue end
+      var x1 = 2.0 + loc * self.map_step
+      var xmax = st == 0 ? x1 : (2.0 + (s_idx - self.map_start) * self.map_step)
+      var x0 = x1
+      var prev = prev_x.find(vid)
+      if prev != nil && prev[0] == dir
+        var delta = x1 - prev[1]
+        if delta > -16.0 && delta < 16.0 x0 = prev[1] end
+      end
+      out.push([vid, dir, x0, x1, now, st, xmax])
+    end
+
+    self.trains = out
+    self.veh_loaded = true
   end
 
   def rebuild()
@@ -229,23 +363,19 @@ class PorterRed
     if !self.loaded || now_ms_val < 0
       self.sb_runs = [["...", 0x666666]]
       self.nb_runs = [["...", 0x666666]]
-      self.sb_runs_off = self.sb_runs
-      self.nb_runs_off = self.nb_runs
       return
     end
     var now_s = int(now_ms_val / 1000)
     var single_tall = (height() >= 16 && self.dir != "both")
-    var max_w = single_tall ? width() - 16 : (height() < 16 ? width() - 14 : width() - 24)
+    var max_w = single_tall ? width() - 16 : (height() < 16 ? width() - 14 : width() - 21)
     var max_n = single_tall ? 4 : 3
 
     for side : 0 .. 1
       var entries = side == 0 ? self.sb : self.nb
       var has_tags = (side == 0 && self.branch)
       var runs = []
-      var runs_off = []
       var shown = 0
       var last_num = false
-      var has_arr = false
 
       for e : entries
         if shown >= max_n break end
@@ -265,18 +395,12 @@ class PorterRed
 
         var tag = has_tags ? e[1] : ""
         var piece = []
-        var piece_off = []
         if shown > 0
-          var sep = [has_tags ? "①" : ",", 0x777777]
-          piece.push(sep)
-          piece_off.push(sep)
+          piece.push([has_tags ? "①" : ",", 0x777777])
         end
         piece.push([txt, col])
-        piece_off.push([txt, is_brd ? 0x000000 : col])
         if tag != ""
-          var trun = [tag, tag == "A" ? 0xFF6688 : 0x66CCFF]
-          piece.push(trun)
-          piece_off.push(trun)
+          piece.push([tag, tag == "A" ? 0xFF6688 : 0x66CCFF])
         end
 
         var test = []
@@ -289,27 +413,20 @@ class PorterRed
           break
         end
         for r : piece runs.push(r) end
-        for r : piece_off runs_off.push(r) end
-        if is_brd has_arr = true end
         last_num = !is_brd
         shown += 1
       end
 
       if shown == 0
         runs = [["--", 0x666666]]
-        has_arr = false
       elif !has_tags && last_num
-        var mrun = ["m", 0x777777]
-        runs.push(mrun)
-        runs_off.push(mrun)
+        runs.push(["m", 0x777777])
       end
 
       if side == 0
         self.sb_runs = runs
-        self.sb_runs_off = has_arr ? runs_off : runs
       else
         self.nb_runs = runs
-        self.nb_runs_off = has_arr ? runs_off : runs
       end
     end
   end
@@ -333,6 +450,15 @@ class PorterRed
     end
     self.alert_ticks -= 1
 
+    if self.veh_ticks <= 0
+      self.veh_ticks = self.view == 1 ? 10 : max(self.period, 30)
+      if !self.veh_in_flight
+        self.veh_in_flight = true
+        http.get(self.veh_url, / b, st -> self.on_vehicles(b, st), self.veh_opts)
+      end
+    end
+    self.veh_ticks -= 1
+
     if self.loaded
       if self.cd_ticks <= 0
         self.cd_ticks = 10
@@ -345,7 +471,84 @@ class PorterRed
   def draw()
     clear()
     var h = height()
-    if self.view > 0
+    var now = now_ms()
+
+    # View 1: Live animated Red Line subway map around station
+    if self.view == 1
+      var spine_y = h >= 16 ? 10 : 4
+      var sb_y = h >= 16 ? 7 : 1
+      var nb_y = h >= 16 ? 12 : 6
+      if h >= 16
+        for lb : self.st_lbls
+          text(lb[1], 6, lb[0], lb[2])
+        end
+        if self.max_sev >= 3
+          rect_fill(width() - 2, 0, 2, 1, self.max_sev >= 6 ? 0xFF3322 : 0xFFAA00)
+        end
+      end
+
+      # Red Line spine and station markers
+      line(self.st_xs[0], spine_y, self.st_xs[5], spine_y, self.tint)
+      var pulse_on = (now % 1200) < 650
+      for i : 0 .. 5
+        var sx = self.st_xs[i]
+        if i == self.home_local
+          var hcol = pulse_on ? 0xFFFFFF : 0xFFCC66
+          rect_fill(sx - 1, spine_y - 1, 3, 3, hcol)
+          pixel(sx, spine_y, self.tint)
+        else
+          pixel(sx, spine_y - 1, 0xAAAAAA)
+          pixel(sx, spine_y, 0xFFFFFF)
+          pixel(sx, spine_y + 1, 0xAAAAAA)
+        end
+      end
+
+      # Live trains gliding on SB (top) and NB (bottom) tracks
+      var move_flick = (now % 400) < 200
+      var door_blink = (now % 800) < 450
+      for tr : self.trains
+        var dir = tr[1]
+        var x0 = tr[2]
+        var x1 = tr[3]
+        var dt = now - tr[4]
+        var st = tr[5]
+        var xmax = tr[6]
+        var fx = x1
+        if dt < 2500
+          var u = dt / 2500.0
+          fx = x0 + (x1 - x0) * (1.0 - (1.0 - u) * (1.0 - u))
+        elif st > 0
+          var drift = (dt - 2500) * 0.00022
+          fx = dir == 0 ? min(x1 + drift, xmax) : max(x1 - drift, xmax)
+        end
+        var tx = int(fx + 0.5)
+        var ty = dir == 0 ? sb_y : nb_y
+        if st == 0
+          rect_fill(tx - 1, ty, 3, 2, 0x00E676)
+          if door_blink
+            pixel(tx, dir == 0 ? ty + 1 : ty, 0xFFFFFF)
+          end
+        elif dir == 0
+          rect_fill(tx - 1, ty, 1, 2, 0x995500)
+          rect_fill(tx, ty, 1, 2, 0xFFAA00)
+          rect_fill(tx + 1, ty, 1, 2, 0xFFFFFF)
+          if move_flick
+            rect_fill(tx - 2, ty, 1, 2, 0x331A00)
+          end
+        else
+          rect_fill(tx - 1, ty, 1, 2, 0xFFFFFF)
+          rect_fill(tx, ty, 1, 2, 0x33BBFF)
+          rect_fill(tx + 1, ty, 1, 2, 0x115588)
+          if move_flick
+            rect_fill(tx + 2, ty, 1, 2, 0x082233)
+          end
+        end
+      end
+      return
+    end
+
+    # View 2+: Active Red Line alerts
+    if self.view >= 2
       var n = size(self.alerts)
       if h >= 16
         if !self.alerts_loaded
@@ -370,7 +573,7 @@ class PorterRed
           text(15, 6, self.no_alert_hdr)
           text(15, 14, self.no_alert_msg)
         else
-          var idx = self.view - 1
+          var idx = self.view - 2
           if idx >= n idx = 0 end
           var al = self.alerts[idx]
           var acol = al[2]
@@ -391,7 +594,7 @@ class PorterRed
         elif n == 0
           text(2, 6, self.no_alert_msg)
         else
-          var idx = self.view - 1
+          var idx = self.view - 2
           if idx >= n idx = 0 end
           var al = self.alerts[idx]
           var acol = al[2]
@@ -406,10 +609,6 @@ class PorterRed
       end
       return
     end
-
-    var arr_on = (now_ms() % 1000) < 650
-    var sb_r = arr_on ? self.sb_runs : self.sb_runs_off
-    var nb_r = arr_on ? self.nb_runs : self.nb_runs_off
 
     if h >= 16
       # 12x12 MBTA Red Line T roundel: red ring, white disc, bold black T
@@ -429,15 +628,15 @@ class PorterRed
 
       if self.dir == "both"
         text(15, 6, "S", 0xFF5544)
-        text(21, 6, sb_r)
+        text(21, 6, self.sb_runs)
         text(15, 14, "N", 0xFF8855)
-        text(21, 14, nb_r)
+        text(21, 14, self.nb_runs)
       elif self.dir == "south"
         text(16, 6, self.hdr_runs)
-        text(16, 14, sb_r)
+        text(16, 14, self.sb_runs)
       else
         text(16, 6, self.hdr_runs)
-        text(16, 14, nb_r)
+        text(16, 14, self.nb_runs)
       end
     else
       # 8x8 mini MBTA T roundel
@@ -452,21 +651,24 @@ class PorterRed
       var show_sb = (self.dir == "south") || (self.dir == "both" && self.page == 0)
       if show_sb
         text(9, 6, "S", 0xFF5544)
-        text(14, 6, sb_r)
+        text(14, 6, self.sb_runs)
       else
         text(9, 6, "N", 0xFF8855)
-        text(14, 6, nb_r)
+        text(14, 6, self.nb_runs)
       end
     end
   end
 
   def on_knob(event)
     if event != "left" && event != "right" return false end
-    var total = size(self.alerts) > 0 ? size(self.alerts) + 1 : 2
+    var total = 2 + (size(self.alerts) > 0 ? size(self.alerts) : 1)
     if event == "right"
       self.view = (self.view + 1) % total
     else
       self.view = (self.view + total - 1) % total
+    end
+    if self.view == 1 && self.veh_ticks > 10
+      self.veh_ticks = 0
     end
     return true
   end
@@ -482,6 +684,7 @@ class PorterRed
     if btn == "select"
       self.ticks = 0
       self.alert_ticks = 0
+      self.veh_ticks = 0
       return true
     end
   end
