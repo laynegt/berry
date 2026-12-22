@@ -1,13 +1,13 @@
 # @name    NBA Scores
 # @desc    Nightly NBA live score ticker with per-game top scorers from ESPN
 # @author  Antigravity
-# @version 1.4
+# @version 1.5
 # @config  every     number "Refresh"       default=60 min=15 max=300 unit=s help="How often to fetch live scores"
 # @config  dwell     number "Screen time"   default=4 min=2 max=15 unit=s help="Seconds per score or top-scorers screen"
 # @config  filter    select "Games"         default=all options=all,live,final help="Show all games, live only, or finals only"
-# @config  clutch    bool   "Crunch focus"  default=true help="Only cycle active Q4 (<=2m, <=9pt) or OT games"
-# @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to pin first (e.g. BOS, LAL)"
-# @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other cycle, every cycle, or off"
+# @config  smart     bool   "Smart priority" default=true help="Weight urgent, close, and live games higher (off = equal round-robin)"
+# @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to prioritize (e.g. BOS, LAL)"
+# @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other appearance, every time, or off"
 # @config  time_fmt  select "Time format"   default=12-hour options=12-hour,24-hour help="Time format for tipoff times"
 # @config  dec_sep   select "Decimal separator"  default=period options=period,comma help="Decimal separator for pregame averages"
 # @config  hide_idle bool   "Hide if empty" default=false help="Skip app in rotation when no games match"
@@ -16,12 +16,13 @@
 import string
 
 class NbaScores
-  var url, period, dwell_ms, filter, clutch, fav, lead_freq, time24, dec_sep, hide_idle
+  var url, period, dwell_ms, filter, smart, fav, lead_freq, time24, dec_sep, hide_idle
   var live_c, live_dim, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
-  var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, in_clutch
-  var items, slides, score_slides, cyc_slides, cyc_scores
-  var show_ms, pass, pinned, browse_slide, browse_until
+  var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, has_urgent
+  var items, slides, total_w
+  var cur_gi, cur_sub, cur_key, show_lead, step_ms
+  var pinned, credits, lead_flip, prev_gst, final_ms
 
   def init()
     var u = store.get("feed_url")
@@ -33,7 +34,7 @@ class NbaScores
     self.period = max(15, int(store.get("every")))
     self.dwell_ms = max(2, int(store.get("dwell"))) * 1000
     self.filter = store.get("filter")
-    self.clutch = store.get("clutch")
+    self.smart = store.get("smart")
 
     self.abbr_fix = {
       "GS": "GSW", "NY": "NYK", "NO": "NOP",
@@ -84,7 +85,7 @@ class NbaScores
     self.fails = 0
     self.last_err = 0
     self.err_str = ""
-    self.in_clutch = false
+    self.has_urgent = false
     if self.filter == "live"
       self.empty_str = "NO LIVE"
     elif self.filter == "final"
@@ -95,14 +96,17 @@ class NbaScores
 
     self.items = []
     self.slides = []
-    self.score_slides = []
-    self.cyc_slides = []
-    self.cyc_scores = []
-    self.show_ms = now_ms()
-    self.pass = 0
+    self.total_w = 0
+    self.cur_gi = -1
+    self.cur_sub = 0
+    self.cur_key = ""
+    self.show_lead = false
+    self.step_ms = now_ms()
     self.pinned = {}
-    self.browse_slide = -1
-    self.browse_until = 0
+    self.credits = {}
+    self.lead_flip = {}
+    self.prev_gst = {}
+    self.final_ms = {}
   end
 
   def jstr(s, needle, lo, hi)
@@ -135,7 +139,8 @@ class NbaScores
     var b_live = []
     var b_fin = []
     var b_pre = []
-    var has_clutch = false
+    var any_urgent = false
+    var now = now_ms()
 
     var pos = 0
     while true
@@ -248,30 +253,65 @@ class NbaScores
         end
       end
 
-      var is_clutch = false
-      if gst == 2
-        if period >= 5
-          is_clutch = true
-        elif period == 4 && clk_s >= 0 && clk_s <= 120.0
-          var diff = scs[0] - scs[1]
-          if diff < 0 diff = -diff end
-          if diff <= 9
-            is_clutch = true
+      # Track live -> final transitions so fresh Finals keep Normal weight for 10 min
+      var mkey = tris[0] + "@" + tris[1]
+      var is_fresh_fin = false
+      if gst == 3
+        if self.prev_gst.find(mkey, 0) == 2
+          self.final_ms[mkey] = now
+        end
+        var fms = self.final_ms.find(mkey)
+        if fms != nil && (now - fms) < 600000
+          is_fresh_fin = true
+        end
+      elif self.final_ms.find(mkey) != nil
+        self.final_ms.remove(mkey)
+      end
+
+      # Compute Option A base weight (2x integer scale for 1.0 / 2.0 / 3.0 / 3.5 / 4.0 ratios):
+      #   8 (4.0x) Urgent : OT (period >= 5), or Q4 <= 3:00 within 8 pts
+      #   7 (3.5x) Pinned : manual pin floor (applied in recompute_weights; > High, < Urgent)
+      #   6 (3.0x) High   : competitive Q4 (diff <= 12), close Q3 (diff <= 8), or live favorite
+      #   4 (2.0x) Normal : active live Q1-Q4 (non-blowout, non-halftime), or fresh Final (<10m)
+      #   2 (1.0x) Low    : blowout (Q4 >=20 or Q3 >=25), halftime, older Final, or Pregame
+      var is_fav = (self.fav != "" && (tris[0] == self.fav || tris[1] == self.fav))
+      var diff = scs[0] - scs[1]
+      if diff < 0 diff = -diff end
+      var is_urgent = false
+      if gst == 2 && (period >= 5 || (period == 4 && clk_s >= 0 && clk_s <= 180.0 && diff <= 8))
+        is_urgent = true
+      end
+      var base_w = 2
+      if self.smart
+        if is_urgent
+          base_w = 8
+        elif gst == 2
+          var is_half = string.find(sdet, "HALF") >= 0
+          var is_blow = (period == 4 && diff >= 20) || (period == 3 && diff >= 25)
+          if is_half
+            base_w = 2
+          elif is_fav || (period == 4 && diff <= 12) || (period == 3 && diff <= 8)
+            base_w = 6
+          elif is_blow
+            base_w = 2
+          else
+            base_w = 4
           end
+        elif gst == 3 && is_fresh_fin
+          base_w = 4
+        else
+          base_w = 2
         end
       end
+      if is_urgent any_urgent = true end
 
       var rec = [
         gst, tris[0], tris[1], scs[0], scs[1], recs[0], recs[1],
         sdet, period, dclk,
         lnames[0], lpts[0], llines[0],
         lnames[1], lpts[1], llines[1],
-        is_clutch
+        base_w, is_urgent
       ]
-
-      # Determine if this game involves the favorite team (if any)
-      var is_fav = (self.fav != "" && (tris[0] == self.fav || tris[1] == self.fav))
-      if is_clutch has_clutch = true end
 
       if is_fav
         b_fav.push(rec)
@@ -284,15 +324,14 @@ class NbaScores
       end
     end
 
-    # Keep all games in the ordered list so row-15 pips always stay visible;
-    # crunch games are auto-pinned inside rebuild_pins() when self.clutch is true.
+    # Keep all games in the ordered list so row-15 pips always stay visible
     var ordered = []
     for r : b_fav if size(ordered) < 16 ordered.push(r) end end
     for r : b_live if size(ordered) < 16 ordered.push(r) end end
     for r : b_fin if size(ordered) < 16 ordered.push(r) end end
     for r : b_pre if size(ordered) < 16 ordered.push(r) end end
 
-    self.in_clutch = (self.clutch && has_clutch)
+    self.has_urgent = any_urgent
     self.fails = 0
     self.last_err = 0
     self.err_str = ""
@@ -305,7 +344,6 @@ class NbaScores
     var n = size(raw_games)
     var items = []
     var slides = []
-    var score_slides = []
     var dim_c = 0x8899AA
     var sub_c = 0x556677
 
@@ -327,7 +365,9 @@ class NbaScores
       var h_ln = r[13]
       var h_pts_s = r[14]
       var h_raw_l = r[15]
-      var is_cl = r[16]
+      var base_w = r[16]
+      var is_urg = r[17]
+      var key = a_tri + "@" + h_tri
 
       var a_col = self.team_cols.find(a_tri, 0xFF8822)
       var h_col = self.team_cols.find(h_tri, 0xFF8822)
@@ -341,8 +381,8 @@ class NbaScores
       var mini_st = st_txt
 
       if gst == 2
-        st_top_c = is_cl ? 0xFF5533 : self.live_c
-        st_bot_c = is_cl ? 0xFFE082 : 0xC8FFD8
+        st_top_c = is_urg ? 0xFF5533 : self.live_c
+        st_bot_c = is_urg ? 0xFFE082 : 0xC8FFD8
         var p_lbl = period <= 4 ? "Q" + str(period) : (period == 5 ? "OT" : str(period - 4) + "OT")
         if string.find(st_txt, "HALF") >= 0
           st_top = "HALF"
@@ -556,10 +596,10 @@ class NbaScores
         div_x, st_top, st_top_x, st_top_c, st_bot, st_bot_x, st_bot_c, # 11..17
         name_x, name_w, # 18..19
         a_line_runs, h_line_runs, mini_score, mini_lead, # 20..23
-        win, win_x, is_cl, false # 24..27 (26=is_clutch, 27=is_pinned)
+        win, win_x, # 24..25
+        base_w, false, base_w, key, has_lead # 26=base_w, 27=is_pin, 28=eff_w, 29=key, 30=has_lead
       ])
 
-      score_slides.push([i, 0])
       slides.push([i, 0])
       if has_lead
         slides.push([i, 1])
@@ -567,90 +607,157 @@ class NbaScores
     end
 
     self.items = items # all games (kept so row-15 pips always stay visible)
-    self.slides = slides # all game slides (with top scorers)
-    self.score_slides = score_slides # all game slides (scores only)
+    self.slides = slides # all slides for manual knob stepping
 
-    # Drop stale manual pins for matchups no longer in the current slate
+    # Prune per-matchup scheduler state to games currently on the slate
     var kept_pins = {}
+    var kept_cred = {}
+    var kept_flip = {}
+    var kept_prev = {}
+    var kept_fin = {}
+    var c_sum = 0
     for idx : 0 .. n - 1
-      var k = items[idx][1] + "@" + items[idx][2]
-      if self.pinned.find(k) == true
-        kept_pins[k] = true
-      end
+      var it = items[idx]
+      var k = it[29]
+      if self.pinned.find(k) == true kept_pins[k] = true end
+      var cv = self.credits.find(k, 0)
+      kept_cred[k] = cv
+      c_sum += cv
+      if self.lead_flip.find(k) != nil kept_flip[k] = self.lead_flip[k] end
+      kept_prev[k] = it[0]
+      if self.final_ms.find(k) != nil kept_fin[k] = self.final_ms[k] end
     end
-    self.pinned = kept_pins
-    if self.browse_slide >= size(slides)
-      self.browse_slide = -1
-    end
-    self.rebuild_pins()
-  end
-
-  # Recompute per-game pinned flags (manual pins + auto-pinned crunch games)
-  # and select the active auto-cycle lists: pinned games only if any are pinned,
-  # otherwise all games.
-  def rebuild_pins()
-    var n = size(self.items)
-    var p_scores = []
-    var p_slides = []
-    for i : 0 .. n - 1
-      var it = self.items[i]
-      var k = it[1] + "@" + it[2]
-      var pin = (self.clutch && it[26]) || (self.pinned.find(k) == true)
-      it[27] = pin
-      if pin
-        p_scores.push([i, 0])
-        p_slides.push([i, 0])
-        for sl : self.slides
-          if sl[0] == i && sl[1] == 1
-            p_slides.push(sl)
-            break
-          end
+    # Re-center credits around 0 so newly added games start on fair footing
+    if n > 0
+      var c_avg = c_sum / n
+      if c_avg != 0
+        for idx : 0 .. n - 1
+          var k = items[idx][29]
+          kept_cred[k] = kept_cred[k] - c_avg
         end
       end
     end
-    if size(p_scores) > 0
-      self.cyc_scores = p_scores
-      self.cyc_slides = p_slides
+    self.pinned = kept_pins
+    self.credits = kept_cred
+    self.lead_flip = kept_flip
+    self.prev_gst = kept_prev
+    self.final_ms = kept_fin
+    self.recompute_weights()
+
+    # Keep the currently displayed game on screen across background refreshes
+    var found_gi = -1
+    if self.cur_key != ""
+      for idx : 0 .. n - 1
+        if items[idx][29] == self.cur_key
+          found_gi = idx
+          break
+        end
+      end
+    end
+    if found_gi >= 0
+      self.cur_gi = found_gi
+      if self.cur_sub == 1 && !items[found_gi][30]
+        self.cur_sub = 0
+        self.show_lead = false
+      end
     else
-      self.cyc_scores = self.score_slides
-      self.cyc_slides = self.slides
+      self.cur_gi = -1
+      self.advance_sched(now_ms())
     end
   end
 
-  # Total slide count in the active auto-cycle sequence
-  def auto_len()
-    var nc = size(self.cyc_scores)
-    var ns = size(self.cyc_slides)
-    if self.lead_freq == "always" return ns end
-    if self.lead_freq == "off" return nc end
-    return nc + ns
+  # Apply manual pin floor (weight = 7, strictly above High=6 and below Urgent=8)
+  # and refresh total_w for the credit scheduler.
+  def recompute_weights()
+    var n = size(self.items)
+    var tw = 0
+    for i : 0 .. n - 1
+      var it = self.items[i]
+      var pin = self.pinned.find(it[29]) == true
+      var ew = it[26]
+      if pin && ew < 7 ew = 7 end
+      it[27] = pin
+      it[28] = ew
+      tw += ew
+    end
+    self.total_w = tw
   end
 
-  # Map an auto-cycle step index to its [game_idx, sub_screen] slide
-  def auto_slide(stp)
-    var nc = size(self.cyc_scores)
-    var ns = size(self.cyc_slides)
+  # Decide whether this appearance of game `it` should follow Score with Top Scorers
+  def want_lead(it)
+    if !it[30] return false end
+    if self.lead_freq == "always" return true end
+    if self.lead_freq == "off" return false end
+    # "alt": alternate per appearance of each matchup
+    var k = it[29]
+    var f = self.lead_flip.find(k, 0)
+    self.lead_flip[k] = 1 - f
+    return f == 1
+  end
 
-    # If the lead_freq is "always" or "off", then we only show one type of slide, so just wrap around that list.
-    if self.lead_freq == "always"
-      return self.cyc_slides[stp % ns]
-    elif self.lead_freq == "off"
-      return self.cyc_scores[stp % nc]
+  # Option A: Smooth Weighted Round-Robin (credit scheduler).
+  # Every game earns its effective weight per step; the highest-credit game is
+  # shown next and pays total_w, giving exact proportional airtime with smooth
+  # spacing and zero starvation. Ties break in circular order after cur_gi.
+  def advance_sched(now)
+    var n = size(self.items)
+    if n == 0
+      self.cur_gi = -1
+      self.cur_sub = 0
+      self.cur_key = ""
+      self.show_lead = false
+      self.step_ms = now
+      return
+    end
+    if n == 1
+      var it = self.items[0]
+      self.cur_gi = 0
+      self.cur_sub = 0
+      self.cur_key = it[29]
+      self.show_lead = self.want_lead(it)
+      self.step_ms = now
+      return
     end
 
-    var idx = stp % (nc + ns)
-
-    # If the first pass is showing scores, then the second pass shows top scorers;
-    # otherwise the first pass shows top scorers, then the second pass shows scores.
-    if self.pass == 0
-      return idx < nc ? self.cyc_scores[idx] : self.cyc_slides[idx - nc]
+    var start = self.cur_gi >= 0 ? (self.cur_gi + 1) % n : 0
+    var best = start
+    var best_c = -1000000000
+    for off : 0 .. n - 1
+      var i = (start + off) % n
+      var it = self.items[i]
+      var k = it[29]
+      var c = self.credits.find(k, 0) + it[28]
+      self.credits[k] = c
+      if c > best_c
+        best_c = c
+        best = i
+      end
     end
-    return idx < ns ? self.cyc_slides[idx] : self.cyc_scores[idx - ns]
+
+    var win_it = self.items[best]
+    var win_k = win_it[29]
+    self.credits[win_k] = self.credits.find(win_k, 0) - self.total_w
+
+    self.cur_gi = best
+    self.cur_sub = 0
+    self.cur_key = win_k
+    self.show_lead = self.want_lead(win_it)
+    self.step_ms = now
+  end
+
+  # Called when the current slide's dwell_ms expires
+  def on_dwell_done(now)
+    if self.cur_sub == 0 && self.show_lead && self.cur_gi >= 0 && self.cur_gi < size(self.items) && self.items[self.cur_gi][30]
+      self.cur_sub = 1
+      self.step_ms = now
+      return
+    end
+    self.advance_sched(now)
   end
 
   def loop()
     if self.ticks <= 0
-      self.ticks = self.in_clutch ? min(self.period, 15) : self.period
+      self.ticks = self.has_urgent ? min(self.period, 15) : self.period
       if !self.in_flight
         self.in_flight = true
         http.get(self.url, / b, st -> self.on_body(b, st), self.http_opts)
@@ -667,32 +774,31 @@ class NbaScores
   end
 
   def duration()
-    var n = size(self.cyc_scores)
+    var n = size(self.items)
     if !self.loaded || n == 0 return 0 end
-    var with_leads = (self.lead_freq == "always") || (self.lead_freq == "alt" && self.pass == 1)
-    var cnt = with_leads ? size(self.cyc_slides) : n
-    var total = cnt * self.dwell_ms
+    var mult = self.lead_freq == "always" ? 2 : 1
+    var total = n * mult * self.dwell_ms
     if total > 180000 total = 180000 end
     return total
   end
 
   def on_show()
-    self.show_ms = now_ms()
-    self.browse_slide = -1
-  end
-
-  def on_hide()
-    self.browse_slide = -1
-    if size(self.cyc_scores) > 0
-      self.pass = 1 - self.pass
+    var now = now_ms()
+    if size(self.items) > 0
+      self.advance_sched(now)
+    else
+      self.step_ms = now
     end
   end
 
+  def on_hide()
+  end
+
   # TC002 knob navigation:
-  # - press: pin or unpin the currently displayed game (crunch games stay auto-pinned
-  #          while crunch focus is enabled). Auto-cycling restricts to pinned games.
-  # - left / right: step across ALL games (pinned and non-pinned) so you can inspect
-  #                 or pin any game; after dwell_ms, normal auto-cycling resumes.
+  # - press: toggle manual pin on the currently shown game (lifts its scheduler
+  #          weight floor to 7: above High=6, below Urgent=8) and hold for dwell_ms.
+  # - left / right: step directly through all slides (every game's score & top
+  #                 scorers); after dwell_ms, weighted scheduling resumes.
   def on_knob(event)
     var ns = size(self.slides)
     var n = size(self.items)
@@ -707,71 +813,42 @@ class NbaScores
     end
 
     var now = now_ms()
-    var gi = 0
-    var sub = 0
-    var all_idx = 0
-
-    # Resolve currently visible (gi, sub) and its index in the full self.slides list
-    if self.browse_slide >= 0 && now < self.browse_until
-      all_idx = self.browse_slide % ns
-      var sl = self.slides[all_idx]
-      gi = sl[0]
-      sub = sl[1]
-    else
-      var clen = self.auto_len()
-      var el = now - self.show_ms
-      if el < 0 el = 0 end
-      var sl = self.auto_slide(int(el / self.dwell_ms) % clen)
-      gi = sl[0]
-      sub = sl[1]
-      for si : 0 .. ns - 1
-        if self.slides[si][0] == gi && self.slides[si][1] == sub
-          all_idx = si
-          break
-        end
-      end
+    if self.cur_gi < 0 || self.cur_gi >= n
+      self.advance_sched(now)
     end
 
     if event == "press"
-      var it = self.items[gi]
-      # Games in crunch mode cannot be manually unpinned while crunch focus is enabled
-      if self.clutch && it[26]
-        return true
-      end
-      var k = it[1] + "@" + it[2]
+      var it = self.items[self.cur_gi]
+      var k = it[29]
       if self.pinned.find(k) == true
         self.pinned.remove(k)
       else
         self.pinned[k] = true
-      end
-      self.rebuild_pins()
-
-      # Keep showing the game just pinned/unpinned for a full dwell before cycling on
-      var clen = self.auto_len()
-      var found = -1
-      for ci : 0 .. clen - 1
-        var sl = self.auto_slide(ci)
-        if sl[0] == gi && sl[1] == sub
-          found = ci
-          break
+        # Lift negative credit to 0 so a newly pinned game returns promptly
+        if self.credits.find(k, 0) < 0
+          self.credits[k] = 0
         end
       end
-      if found >= 0
-        self.browse_slide = -1
-        self.show_ms = now - found * self.dwell_ms
-      else
-        # Game was just unpinned while other pinned games remain: show feedback briefly,
-        # then draw() will resume auto-cycling onto the next pinned game.
-        self.browse_slide = all_idx
-        self.browse_until = now + self.dwell_ms
-      end
+      self.recompute_weights()
+      self.step_ms = now
       return true
     end
 
-    # Rotate left / right across ALL games (pinned and non-pinned)
-    var next_all = event == "right" ? (all_idx + 1) % ns : (all_idx + ns - 1) % ns
-    self.browse_slide = next_all
-    self.browse_until = now + self.dwell_ms
+    # Rotate left / right across ALL slides (pinned and non-pinned)
+    var cur_si = 0
+    for si : 0 .. ns - 1
+      if self.slides[si][0] == self.cur_gi && self.slides[si][1] == self.cur_sub
+        cur_si = si
+        break
+      end
+    end
+    var next_si = event == "right" ? (cur_si + 1) % ns : (cur_si + ns - 1) % ns
+    var nsl = self.slides[next_si]
+    self.cur_gi = nsl[0]
+    self.cur_sub = nsl[1]
+    self.cur_key = self.items[self.cur_gi][29]
+    self.show_lead = false
+    self.step_ms = now
     return true
   end
 
@@ -833,55 +910,15 @@ class NbaScores
       return
     end
 
-    # Resolve active game index and sub-screen (0 = score, 1 = top scorers)
-    var gi = 0
-    var sub = 0
-    var ns = size(self.slides)
+    # Advance credit scheduler when current slide's dwell expires
     var now = now_ms()
-    if self.browse_slide >= 0 && ns > 0
-      if now < self.browse_until
-        var bsl = self.slides[self.browse_slide % ns]
-        gi = bsl[0]
-        sub = bsl[1]
-      else
-        # Knob browse dwell finished: resume auto-cycling at the next slide/pinned game
-        var bsl = self.slides[self.browse_slide % ns]
-        var bgi = bsl[0]
-        var bsub = bsl[1]
-        self.browse_slide = -1
-        var clen = self.auto_len()
-        if clen > 0
-          var target = -1
-          for ci : 0 .. clen - 1
-            var asl = self.auto_slide(ci)
-            if asl[0] == bgi && asl[1] == bsub
-              target = (ci + 1) % clen
-              break
-            end
-          end
-          if target < 0
-            target = 0
-            for ci : 0 .. clen - 1
-              if self.auto_slide(ci)[0] > bgi
-                target = ci
-                break
-              end
-            end
-          end
-          self.show_ms = now - target * self.dwell_ms
-          var sl = self.auto_slide(target)
-          gi = sl[0]
-          sub = sl[1]
-        end
-      end
-    elif self.auto_len() > 0
-      var el = now - self.show_ms
-      if el < 0 el = 0 end
-      var sl = self.auto_slide(int(el / self.dwell_ms))
-      gi = sl[0]
-      sub = sl[1]
+    if self.cur_gi < 0 || self.cur_gi >= num_games
+      self.advance_sched(now)
+    elif now - self.step_ms >= self.dwell_ms
+      self.on_dwell_done(now)
     end
-
+    var gi = self.cur_gi
+    var sub = self.cur_sub
     var it = self.items[gi]
 
     if h < 16
@@ -933,7 +970,7 @@ class NbaScores
     end
 
     # Bottom row (y = 15): status-coded game pips (bright = active, dim = other)
-    # Pinned (manual or crunch) = red, Live = live_c, Pregame = blue, Finished = white/slate
+    # Manually pinned = red, Live = live_c, Pregame = blue, Finished = white/slate
     if num_games > 1
       var step = num_games <= 15 ? 3 : 2
       var pw = step == 3 ? 2 : 1
