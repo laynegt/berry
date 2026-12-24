@@ -1,14 +1,14 @@
 # @name    NBA Scores
 # @desc    Nightly NBA live score ticker with per-game top scorers from ESPN
 # @author  Antigravity
-# @version 1.6
+# @version 1.7
 # @config  every     number "Refresh"       default=60 min=15 max=300 unit=s help="How often to fetch live scores"
 # @config  dwell     number "Screen time"   default=4 min=2 max=15 unit=s help="Seconds per score or top-scorers screen"
 # @config  filter    select "Games"         default=all options=all,live,final help="Show all games, live only, or finals only"
 # @config  smart     bool   "Smart priority" default=true help="Weight urgent, close, and live games higher (off = equal round-robin)"
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to prioritize (e.g. BOS, LAL)"
 # @config  pregame   select "Pregame info"  default="W/L records" options="W/L records,odds/TV" help="Show W/L records or away spread and national TV/streaming pregame"
-# @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other appearance, every time, or off"
+# @config  lead_min  number "Top scorers"   default=5 min=0 max=60 unit=min help="Show each game's top scorers every N minutes (0 = off)"
 # @config  time_fmt  select "Time format"   default=12-hour options=12-hour,24-hour help="Time format for tipoff times"
 # @config  dec_sep   select "Decimal separator"  default=period options=period,comma help="Decimal separator for pregame averages"
 # @config  hide_idle bool   "Hide if empty" default=false help="Skip app in rotation when no games match"
@@ -17,13 +17,13 @@
 import string
 
 class NbaScores
-  var url, period, dwell_ms, filter, smart, fav, pregame, lead_freq, time24, dec_sep, hide_idle
+  var url, period, dwell_ms, filter, smart, fav, pregame, lead_ms, time24, dec_sep, hide_idle
   var live_c, live_dim, lead_c, fg
   var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix, tv_short
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, has_urgent
   var items, slides, total_w
   var cur_gi, cur_sub, cur_key, show_lead, step_ms
-  var pinned, credits, lead_flip, prev_gst, final_ms
+  var pinned, credits, lead_last, prev_gst, final_ms
 
   def init()
     var u = store.get("feed_url")
@@ -63,7 +63,7 @@ class NbaScores
     end
 
     self.pregame = store.get("pregame") # "W/L records" or "odds/TV"
-    self.lead_freq = store.get("lead_freq") # "always", "alt", or "off"
+    self.lead_ms = max(0, int(store.get("lead_min"))) * 60000 # 0 = off
     self.time24 = store.get("time_fmt") == "24-hour"
     self.dec_sep = store.get("dec_sep")
     self.hide_idle = store.get("hide_idle")
@@ -113,7 +113,7 @@ class NbaScores
     self.step_ms = now_ms()
     self.pinned = {}
     self.credits = {}
-    self.lead_flip = {}
+    self.lead_last = {}
     self.prev_gst = {}
     self.final_ms = {}
   end
@@ -717,7 +717,7 @@ class NbaScores
     # Prune per-matchup scheduler state to games currently on the slate
     var kept_pins = {}
     var kept_cred = {}
-    var kept_flip = {}
+    var kept_lead = {}
     var kept_prev = {}
     var kept_fin = {}
     var c_sum = 0
@@ -728,7 +728,7 @@ class NbaScores
       var cv = self.credits.find(k, 0)
       kept_cred[k] = cv
       c_sum += cv
-      if self.lead_flip.find(k) != nil kept_flip[k] = self.lead_flip[k] end
+      if self.lead_last.find(k) != nil kept_lead[k] = self.lead_last[k] end
       kept_prev[k] = it[0]
       if self.final_ms.find(k) != nil kept_fin[k] = self.final_ms[k] end
     end
@@ -744,7 +744,7 @@ class NbaScores
     end
     self.pinned = kept_pins
     self.credits = kept_cred
-    self.lead_flip = kept_flip
+    self.lead_last = kept_lead
     self.prev_gst = kept_prev
     self.final_ms = kept_fin
     self.recompute_weights()
@@ -789,15 +789,10 @@ class NbaScores
   end
 
   # Decide whether this appearance of game `it` should follow Score with Top Scorers
-  def want_lead(it)
-    if !it[30] return false end
-    if self.lead_freq == "always" return true end
-    if self.lead_freq == "off" return false end
-    # "alt": alternate per appearance of each matchup
-    var k = it[29]
-    var f = self.lead_flip.find(k, 0)
-    self.lead_flip[k] = 1 - f
-    return f == 1
+  def want_lead(it, now)
+    if !it[30] || self.lead_ms <= 0 return false end
+    var last = self.lead_last.find(it[29])
+    return last == nil || (now - last) >= self.lead_ms
   end
 
   # Option A: Smooth Weighted Round-Robin (credit scheduler).
@@ -819,7 +814,7 @@ class NbaScores
       self.cur_gi = 0
       self.cur_sub = 0
       self.cur_key = it[29]
-      self.show_lead = self.want_lead(it)
+      self.show_lead = self.want_lead(it, now)
       self.step_ms = now
       return
     end
@@ -846,7 +841,7 @@ class NbaScores
     self.cur_gi = best
     self.cur_sub = 0
     self.cur_key = win_k
-    self.show_lead = self.want_lead(win_it)
+    self.show_lead = self.want_lead(win_it, now)
     self.step_ms = now
   end
 
@@ -854,6 +849,7 @@ class NbaScores
   def on_dwell_done(now)
     if self.cur_sub == 0 && self.show_lead && self.cur_gi >= 0 && self.cur_gi < size(self.items) && self.items[self.cur_gi][30]
       self.cur_sub = 1
+      self.lead_last[self.items[self.cur_gi][29]] = now
       self.step_ms = now
       return
     end
@@ -881,8 +877,7 @@ class NbaScores
   def duration()
     var n = size(self.items)
     if !self.loaded || n == 0 return 0 end
-    var mult = self.lead_freq == "always" ? 2 : 1
-    var total = n * mult * self.dwell_ms
+    var total = n * self.dwell_ms
     if total > 180000 total = 180000 end
     return total
   end
