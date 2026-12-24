@@ -1,12 +1,13 @@
 # @name    NBA Scores
 # @desc    Nightly NBA live score ticker with per-game top scorers from ESPN
 # @author  Antigravity
-# @version 1.5
+# @version 1.6
 # @config  every     number "Refresh"       default=60 min=15 max=300 unit=s help="How often to fetch live scores"
 # @config  dwell     number "Screen time"   default=4 min=2 max=15 unit=s help="Seconds per score or top-scorers screen"
 # @config  filter    select "Games"         default=all options=all,live,final help="Show all games, live only, or finals only"
 # @config  smart     bool   "Smart priority" default=true help="Weight urgent, close, and live games higher (off = equal round-robin)"
 # @config  fav       text   "Favorite team" default="" maxlen=16 help="Optional 3-letter team code to prioritize (e.g. BOS, LAL)"
+# @config  pregame   select "Pregame info"  default="W/L records" options="W/L records,odds/TV" help="Show W/L records or away spread and national TV/streaming pregame"
 # @config  lead_freq select "Top scorers"   default=alt options=alt,always,off help="Show top scorers every other appearance, every time, or off"
 # @config  time_fmt  select "Time format"   default=12-hour options=12-hour,24-hour help="Time format for tipoff times"
 # @config  dec_sep   select "Decimal separator"  default=period options=period,comma help="Decimal separator for pregame averages"
@@ -16,9 +17,9 @@
 import string
 
 class NbaScores
-  var url, period, dwell_ms, filter, smart, fav, lead_freq, time24, dec_sep, hide_idle
+  var url, period, dwell_ms, filter, smart, fav, pregame, lead_freq, time24, dec_sep, hide_idle
   var live_c, live_dim, lead_c, fg
-  var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix
+  var http_opts, name_scroll_opts, mini_scroll_opts, team_cols, abbr_fix, tv_short
   var ticks, in_flight, loaded, fails, last_err, err_str, empty_str, has_urgent
   var items, slides, total_w
   var cur_gi, cur_sub, cur_key, show_lead, step_ms
@@ -40,6 +41,13 @@ class NbaScores
       "GS": "GSW", "NY": "NYK", "NO": "NOP",
       "SA": "SAS", "UTAH": "UTA", "WSH": "WAS"
     }
+    self.tv_short = {
+      "PRIME VIDEO": "PRIME",
+      "AMAZON PRIME": "PRIME",
+      "NBA TV": "NBATV",
+      "PEACOCK": "PCOCK",
+      "TELEMUNDO": "TLMD"
+    }
 
     var fv = store.get("fav")
     if type(fv) == "string"
@@ -54,6 +62,7 @@ class NbaScores
       self.fav = ""
     end
 
+    self.pregame = store.get("pregame") # "W/L records" or "odds/TV"
     self.lead_freq = store.get("lead_freq") # "always", "alt", or "off"
     self.time24 = store.get("time_fmt") == "24-hour"
     self.dec_sep = store.get("dec_sep")
@@ -305,12 +314,69 @@ class NbaScores
       end
       if is_urgent any_urgent = true end
 
+      # Pregame extras: away team point spread and first national TV/streaming network
+      var a_odds = ""
+      var nat_tv = ""
+      if gst == 1
+        var bi = string.find(body, "\"broadcasts\":[", st_i)
+        if bi >= 0 && bi < endp
+          var bend = string.find(body, "\"format\":{", bi)
+          if bend < 0 || bend > endp
+            bend = string.find(body, "\"geoBroadcasts\":[", bi)
+          end
+          if bend < 0 || bend > endp
+            bend = bi + 800
+            if bend > endp bend = endp end
+          end
+          var ni = string.find(body, "\"market\":\"national\"", bi)
+          if ni >= 0 && ni < bend
+            nat_tv = self.jstr(body, "\"names\":[\"", ni, bend)
+          end
+        end
+
+        var oi = string.find(body, "\"odds\":[", st_i)
+        if oi >= 0 && oi < endp
+          var psi = string.find(body, "\"pointSpread\":{", oi)
+          if psi >= 0 && psi < endp
+            var ps_end = string.find(body, "\"total\":{", psi)
+            if ps_end < 0 || ps_end > endp ps_end = endp end
+            var pai = string.find(body, "\"away\":{", psi)
+            if pai >= 0 && pai < ps_end
+              var p_end = pai + 240
+              if p_end > ps_end p_end = ps_end end
+              var ci_c = string.find(body, "\"close\":{", pai)
+              var lo_l = (ci_c >= 0 && ci_c < p_end) ? ci_c : pai
+              a_odds = self.jstr(body, "\"line\":\"", lo_l, p_end)
+            end
+          end
+          if a_odds == ""
+            var o_end = oi + 500
+            if o_end > endp o_end = endp end
+            var o_slice = body[oi .. o_end - 1]
+            var spm = re.search("\"spread\":(-?[0-9.]+)", o_slice)
+            if spm != nil
+              var sp = num(spm[1])
+              if sp != nil
+                var asp = -sp
+                if asp == 0
+                  a_odds = "PK"
+                elif asp > 0
+                  a_odds = "+" + str(asp)
+                else
+                  a_odds = str(asp)
+                end
+              end
+            end
+          end
+        end
+      end
+
       var rec = [
         gst, tris[0], tris[1], scs[0], scs[1], recs[0], recs[1],
         sdet, period, dclk,
         lnames[0], lpts[0], llines[0],
         lnames[1], lpts[1], llines[1],
-        base_w, is_urgent
+        base_w, is_urgent, a_odds, nat_tv
       ]
 
       if is_fav
@@ -367,6 +433,8 @@ class NbaScores
       var h_raw_l = r[15]
       var base_w = r[16]
       var is_urg = r[17]
+      var a_odds = r[18]
+      var nat_tv = r[19]
       var key = a_tri + "@" + h_tri
 
       var a_col = self.team_cols.find(a_tri, 0xFF8822)
@@ -438,16 +506,31 @@ class NbaScores
         end
       end
 
-      # Score / record strings and colors
+      # Score / record / odds+TV strings and colors
       var a_val = ""
       var h_val = ""
       var a_val_c = self.fg
       var h_val_c = self.fg
       if gst == 1
-        a_val = a_rec
-        h_val = h_rec
-        a_val_c = dim_c
-        h_val_c = dim_c
+        if self.pregame == "odds/TV"
+          if a_odds != ""
+            a_val = string.toupper(a_odds)
+            if self.dec_sep == "comma"
+              a_val = string.replace(a_val, ".", ",")
+            end
+          end
+          if nat_tv != ""
+            var tv_up = string.toupper(nat_tv)
+            h_val = self.tv_short.find(tv_up, tv_up)
+          end
+          a_val_c = dim_c
+          h_val_c = self.lead_c
+        else
+          a_val = a_rec
+          h_val = h_rec
+          a_val_c = dim_c
+          h_val_c = dim_c
+        end
       else
         a_val = str(a_sc)
         h_val = str(h_sc)
@@ -491,6 +574,21 @@ class NbaScores
           if max_vw <= (sx - 1) - (tri_end + 1)
             div_x = -1
             score_r = sx - 1
+            a_val_x = score_r - a_vw
+            h_val_x = score_r - h_vw
+          elif self.pregame == "odds/TV"
+            # Drop divider and trim any overly long TV network name independently
+            div_x = -1
+            score_r = sx - 1
+            var avail = score_r - (tri_end + 1)
+            if a_vw > avail
+              a_val = ""
+              a_vw = 0
+            end
+            while h_val != "" && h_vw > avail
+              h_val = size(h_val) > 1 ? h_val[0 .. size(h_val) - 2] : ""
+              h_vw = h_val != "" ? text_ink_width(h_val) : 0
+            end
             a_val_x = score_r - a_vw
             h_val_x = score_r - h_vw
           else
@@ -560,6 +658,10 @@ class NbaScores
       var mini_score = nil
       if gst == 1
         mini_score = [[a_tri, a_col], [" @ ", dim_c], [h_tri, h_col], [" " + mini_st, st_top_c]]
+        if self.pregame == "odds/TV"
+          if a_val != "" mini_score.push([" " + a_val, dim_c]) end
+          if h_val != "" mini_score.push([" " + h_val, self.lead_c]) end
+        end
       else
         mini_score = [
           [a_tri + " ", a_col], [a_val + " ", a_val_c],
