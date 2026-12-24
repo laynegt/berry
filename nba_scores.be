@@ -565,6 +565,9 @@ class NbaScores
           win_x = score_r + 1
         end
       end
+      if gst == 1 && self.pregame == "odds/TV" && max(a_vw, h_vw) <= (score_r - 1) - (tri_end + 1)
+        score_r -= 1
+      end
       var a_val_x = score_r - a_vw
       var h_val_x = score_r - h_vw
 
